@@ -18,6 +18,7 @@ import {
   Sparkles,
   CheckCircle2,
   Activity,
+  LogIn,
 } from 'lucide-react';
 import { api } from '../api/client.js';
 import { SAMPLE_IMAGE_REPORT } from '../assets/sampleImageReport.js';
@@ -546,8 +547,9 @@ export default function Landing({ user, isGuest = false, onEnterGuest }) {
             </button>
           ) : (
             <Link to="/login" className="landing-nav-secondary-btn">
+              <LogIn size={14} className="signin-lead-icon" aria-hidden="true" />
               <span>Sign in</span>
-              <ArrowRight size={14} />
+              <ArrowRight size={14} className="signin-arrow-icon" aria-hidden="true" />
             </Link>
           )}
         </div>

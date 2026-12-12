@@ -1,22 +1,22 @@
 .login-page-container {
   position: relative;
-  width: 100vw;
+  width: 100%;
   min-height: 100vh;
+  padding: 24px 16px;
   display: flex;
   align-items: center;
   justify-content: center;
   z-index: 2;
-  overflow: hidden;
   background-color: transparent;
 }
 
 .login-card {
-  width: 90%;
-  max-width: 440px;
-  padding: 40px 36px;
+  width: 100%;
+  max-width: 460px;
+  padding: 28px 32px;
   display: flex;
   flex-direction: column;
-  gap: 22px;
+  gap: 20px;
   text-align: center;
   background: var(--bg-card);
   border: 1px solid var(--border);
@@ -24,20 +24,69 @@
   box-shadow: var(--shadow-xl);
   position: relative;
   z-index: 2;
-  transition: var(--transition);
+}
+
+.login-card::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: linear-gradient(90deg, var(--accent), #6366f1);
+}
+
+.login-top-nav {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.login-back-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-secondary);
+  text-decoration: none;
+  font-size: 0.82rem;
+  font-weight: 600;
+  min-height: 36px;
+  transition: color 0.15s ease;
+}
+
+.login-back-link:hover {
+  color: var(--accent);
+}
+
+.login-redirect-badge {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: var(--radius-xs);
+  background: var(--accent-light);
+  color: var(--accent);
 }
 
 .login-header {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
 }
 
-.login-logo {
+.login-crest {
+  width: 52px;
+  height: 52px;
+  border-radius: 14px;
+  background: var(--accent-light);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  box-shadow: 0 0 22px rgba(56, 189, 248, 0.14);
   display: flex;
   align-items: center;
-  gap: 10px;
+  justify-content: center;
 }
 
 .logo-icon {
@@ -45,10 +94,11 @@
 }
 
 .login-title {
-  font-size: 1.85rem;
+  font-size: 1.65rem;
   font-weight: 800;
   color: var(--text-primary);
-  letter-spacing: -0.5px;
+  letter-spacing: -0.02em;
+  margin: 0;
 }
 
 .brand-highlight {
@@ -56,24 +106,41 @@
 }
 
 .login-subtitle {
-  font-size: 0.875rem;
+  font-size: 0.9rem;
   color: var(--text-secondary);
   line-height: 1.5;
+  margin: 0;
+  max-width: 340px;
+}
+
+.login-oauth-panel {
+  padding: 14px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-widget-subtle);
+  border: 1px solid var(--border-light);
 }
 
 .login-oauth-wrapper {
   display: flex;
+  flex-direction: column;
+  align-items: center;
   justify-content: center;
-  margin: 4px 0;
+  min-height: 44px;
+}
+
+.oauth-loading-hint {
+  font-size: 0.82rem;
+  color: var(--text-muted);
+  padding: 8px 0;
 }
 
 .auth-error-banner {
   color: var(--danger);
   background: var(--danger-light);
   border: 1px solid var(--danger);
-  padding: 8px 14px;
+  padding: 10px 14px;
   border-radius: var(--radius-xs);
-  font-size: 0.825rem;
+  font-size: 0.84rem;
 }
 
 .divider-line {
@@ -94,19 +161,24 @@
   border-bottom: 1px solid var(--border);
 }
 
-.divider-line::before { margin-right: 12px; }
-.divider-line::after { margin-left: 12px; }
+.divider-line::before {
+  margin-right: 12px;
+}
+
+.divider-line::after {
+  margin-left: 12px;
+}
 
 .guest-btn {
   width: 100%;
   padding: 12px;
-  font-size: 0.875rem;
+  font-size: 0.88rem;
 }
 
 .login-feature-list {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
   text-align: left;
   border-top: 1px solid var(--border-light);
   padding-top: 16px;
@@ -116,8 +188,8 @@
   display: flex;
   align-items: center;
   gap: 10px;
-  font-size: 0.775rem;
-  font-weight: 600;
+  font-size: 0.82rem;
+  font-weight: 500;
   color: var(--text-secondary);
 }
 
@@ -128,13 +200,8 @@
 
 .google-oauth-overlay {
   position: fixed;
-  top: 0;
-  left: 0;
-  width: 100vw;
-  height: 100vh;
+  inset: 0;
   background: var(--overlay-soft);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
   z-index: 2000;
   display: flex;
   align-items: center;
@@ -150,4 +217,10 @@
   align-items: center;
   text-align: center;
   gap: 16px;
+}
+
+@media (max-width: 480px) {
+  .login-card {
+    padding: 22px 18px;
+  }
 }

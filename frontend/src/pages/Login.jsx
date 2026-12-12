@@ -1,6 +1,14 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
-import { useLocation, useNavigate } from 'react-router-dom';
-import { ShieldCheck, Lock, ArrowRight, ShieldAlert, Zap } from 'lucide-react';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
+import {
+  ShieldCheck,
+  Lock,
+  ArrowLeft,
+  ArrowRight,
+  FileImage,
+  History,
+  Download,
+} from 'lucide-react';
 import { api, setToken, setStoredUser } from '../api/client.js';
 import { createGuestUser, isGuestUser } from '../utils/authSession.js';
 import './Login.css';
@@ -27,6 +35,7 @@ export default function Login({ onLogin, user }) {
   const navigate = useNavigate();
   const location = useLocation();
   const [googleLoading, setGoogleLoading] = useState(false);
+  const [gsiReady, setGsiReady] = useState(false);
   const [loadingTitle, setLoadingTitle] = useState('Connecting Google Account');
   const [loadingMessage, setLoadingMessage] = useState('Verifying your account details securely...');
   const [authError, setAuthError] = useState('');
@@ -53,8 +62,8 @@ export default function Login({ onLogin, user }) {
       setGoogleLoading(false);
       navigate(redirectTarget, { replace: true });
     } catch (err) {
-      console.error("Google authentication failed:", err);
-      setAuthError(err.message || "Verification of Google accounts failed.");
+      console.error('Google authentication failed:', err);
+      setAuthError(err.message || 'Verification of Google account failed.');
       setGoogleLoading(false);
     }
   }, [navigate, onLogin, redirectTarget]);
@@ -77,39 +86,40 @@ export default function Login({ onLogin, user }) {
   useEffect(() => {
     const initGoogleOAuth = () => {
       /* global google */
-      if (typeof google !== 'undefined') {
+      if (typeof google !== 'undefined' && google?.accounts?.id) {
         try {
-          const client_id = import.meta.env.VITE_GOOGLE_CLIENT_ID || "1028308412850-dummyclientid.apps.googleusercontent.com";
-          
+          const client_id =
+            import.meta.env.VITE_GOOGLE_CLIENT_ID ||
+            '1028308412850-dummyclientid.apps.googleusercontent.com';
+
           google.accounts.id.initialize({
             client_id: client_id,
-            callback: (resp) => credentialCallbackRef.current(resp)
+            callback: (resp) => credentialCallbackRef.current(resp),
           });
 
-          const btnHost = document.getElementById("google-signin-btn-div");
+          const btnHost = document.getElementById('google-signin-btn-div');
           if (btnHost) {
-            google.accounts.id.renderButton(
-              btnHost,
-              {
-                theme: "filled_blue",
-                size: "large",
-                width: 340,
-                text: "signin_with",
-                shape: "rectangular"
-              }
-            );
+            google.accounts.id.renderButton(btnHost, {
+              theme: 'filled_blue',
+              size: 'large',
+              width: 340,
+              text: 'signin_with',
+              shape: 'rectangular',
+            });
+            setGsiReady(true);
           }
+          return true;
         } catch (err) {
-          console.error("Google Identity Services render error:", err);
+          console.error('Google Identity Services render error:', err);
         }
       }
+      return false;
     };
 
-    initGoogleOAuth();
+    if (initGoogleOAuth()) return undefined;
 
     const pollTimer = setInterval(() => {
-      if (typeof google !== 'undefined') {
-        initGoogleOAuth();
+      if (initGoogleOAuth()) {
         clearInterval(pollTimer);
       }
     }, 500);
@@ -119,51 +129,74 @@ export default function Login({ onLogin, user }) {
 
   return (
     <div className="login-page-container">
-      <div className="login-card glass-card animate-fade-in">
+      <div className="login-card glass-card">
+        <div className="login-top-nav">
+          <Link to="/" className="login-back-link">
+            <ArrowLeft size={14} aria-hidden="true" />
+            <span>Back to home</span>
+          </Link>
+          {redirectTarget !== '/dashboard' && (
+            <span className="login-redirect-badge">Continues to {redirectTarget}</span>
+          )}
+        </div>
+
         <div className="login-header">
-          <div className="login-logo">
-            <ShieldCheck size={36} className="logo-icon" />
-            <h1 className="login-title">Shield<span className="brand-highlight">.AI</span></h1>
+          <div className="login-crest">
+            <ShieldCheck size={28} className="logo-icon" aria-hidden="true" />
           </div>
+          <h1 className="login-title">
+            Sign in to Shield<span className="brand-highlight">.AI</span>
+          </h1>
           <p className="login-subtitle">
-            Enterprise Digital Assets & Media Forensics Portal
+            Sign in with Google to upload media files and save private scan history.
           </p>
         </div>
 
-        <div className="login-oauth-wrapper">
-          <div id="google-signin-btn-div"></div>
+        <div className="login-oauth-panel">
+          <div className="login-oauth-wrapper">
+            <div id="google-signin-btn-div" />
+            {!gsiReady && (
+              <div className="oauth-loading-hint" role="status" aria-live="polite">
+                Loading Google Sign-In button…
+              </div>
+            )}
+          </div>
         </div>
 
         {authError && (
-          <div className="auth-error-banner">
+          <div className="auth-error-banner" role="alert">
             {authError}
           </div>
         )}
 
-        <div className="divider-line">Or explore console</div>
+        <div className="divider-line">Or explore without signing in</div>
 
-        <button onClick={handleGuestLogin} className="btn btn-secondary guest-btn">
-          <Lock size={15} />
+        <button type="button" onClick={handleGuestLogin} className="btn btn-secondary guest-btn">
+          <Lock size={15} aria-hidden="true" />
           <span>Enter as Guest Inspector</span>
-          <ArrowRight size={14} />
+          <ArrowRight size={14} aria-hidden="true" />
         </button>
 
-        <div className="login-feature-list">
+        <div className="login-feature-list" aria-label="Account benefits">
           <div className="login-feature-item">
-            <ShieldAlert size={14} className="feature-icon" />
-            <span>ELA Image & Video Splice Forensics</span>
+            <FileImage size={15} className="feature-icon" aria-hidden="true" />
+            <span>Upload images, video, and audio for server-side checks</span>
           </div>
           <div className="login-feature-item">
-            <Zap size={14} className="feature-icon" />
-            <span>Shannon Entropy Phishing Protection</span>
+            <History size={15} className="feature-icon" aria-hidden="true" />
+            <span>Keep private scan history across sessions</span>
+          </div>
+          <div className="login-feature-item">
+            <Download size={15} className="feature-icon" aria-hidden="true" />
+            <span>Export JSON, CSV, and printable PDF summaries</span>
           </div>
         </div>
       </div>
 
       {googleLoading && (
-        <div className="google-oauth-overlay">
+        <div className="google-oauth-overlay" role="status" aria-live="polite">
           <div className="oauth-popup glass-card">
-            <div className="spinner"></div>
+            <div className="spinner" aria-hidden="true" />
             <h4>{loadingTitle}</h4>
             <p>{loadingMessage}</p>
           </div>
