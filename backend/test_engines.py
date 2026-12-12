@@ -109,6 +109,33 @@ def test_audio_pcm_stats_isolate_prosody():
     assert quiet_stats["zcr_cv"] < varied_stats["zcr_cv"]
 
 
+def test_voice_clone_detector_identifies_synthetic_monotone():
+    # Pure tone simulates robotic / monotone synthetic source with zero natural jitter/shimmer
+    sr = 16000
+    t = np.arange(sr * 2) / sr
+    synthetic_clip = (np.sin(2 * np.pi * 220 * t) * 16384).astype(np.float32)
+    vc = audio_engine.detect_voice_clone_advanced(synthetic_clip, sr)
+
+    assert "voice_clone_risk" in vc
+    assert vc["voice_clone_risk"] > 50
+    assert "shimmer_pct" in vc
+    assert "spectral_flux" in vc
+    assert "vocoder_architecture" in vc
+    assert len(vc["vocoder_signals"]) > 0
+
+
+def test_audio_frequency_spectrum_and_waveform_envelope():
+    rng = np.random.default_rng(42)
+    samples = (rng.normal(size=16000) * 8000).astype(np.float32)
+    spectrum = audio_engine._compute_frequency_spectrum(samples, 16000, 48)
+    envelope = audio_engine._compute_waveform_envelope(samples, 80)
+
+    assert len(spectrum) == 48
+    assert all(5.0 <= val <= 100.0 for val in spectrum)
+    assert len(envelope) == 80
+    assert all(0.0 <= val <= 100.0 for val in envelope)
+
+
 # ─── Video Engine (fallback path, no ffmpeg) ─────────────────────────────────
 
 def test_video_fallback_is_honest_when_ffmpeg_missing(monkeypatch):
@@ -119,3 +146,120 @@ def test_video_fallback_is_honest_when_ffmpeg_missing(monkeypatch):
     assert result["risk_level"] == "Analysis Unavailable"
     assert len(result["timeline"]) == 20
     assert all(item["status"] == "clean" for item in result["timeline"])
+    assert "c2pa" in result
+
+
+# ─── Engine G: C2PA & Provenance Manifest Verification ───────────────────────
+
+from app import c2pa_engine
+
+
+def test_c2pa_unsigned_media():
+    result = c2pa_engine.verify_c2pa_manifest(b"\xff\xd8\xff\xe0\x00\x10JFIF" + b"\x00" * 100, "photo.jpg")
+    assert result["has_c2pa"] is False
+    assert result["verdict"] == "UNSIGNED_MEDIA"
+    assert result["status"] == "none"
+
+
+def test_c2pa_isobmff_uuid_detection():
+    payload = b"\x00\x00\x00\x28uuid" + c2pa_engine.C2PA_UUID_BYTES + b"\x00" * 16
+    result = c2pa_engine.verify_c2pa_manifest(payload, "video.mp4")
+    assert result["has_c2pa"] is True
+    assert "uuid:c2pa" in result["manifest_box_types"]
+
+
+def test_c2pa_xmp_ai_generation_manifest():
+    xmp_sample = (
+        b'<x:xmpmeta xmlns:x="adobe:ns:meta/">'
+        b'<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+        b'<rdf:Description xmlns:c2pa="http://c2pa.org/" xmlns:iptcExt="http://iptc.org/std/Iptc4xmpExt/2008-02-29/">'
+        b'<c2pa:claim_generator>Adobe Firefly 2.0</c2pa:claim_generator>'
+        b'<c2pa:action>c2pa.created</c2pa:action>'
+        b'<iptcExt:DigitalSourceType>http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia</iptcExt:DigitalSourceType>'
+        b'</rdf:Description></rdf:RDF></x:xmpmeta>'
+    )
+    result = c2pa_engine.verify_c2pa_manifest(b"\xff\xd8\xff\xe1\x02\x00" + xmp_sample + b"\xff\xd9", "ai_art.jpg")
+    assert result["has_c2pa"] is True
+    assert result["verdict"] == "GENERATIVE_AI"
+    assert result["status"] == "certified_synthetic"
+    assert result["claim_generator"] == "Adobe Firefly 2.0"
+    assert "trainedAlgorithmicMedia" in (result["digital_source_type"] or "")
+    assert result["confidence"] >= 95
+
+
+def test_c2pa_hardware_camera_provenance():
+    xmp_hw = (
+        b'<x:xmpmeta xmlns:x="adobe:ns:meta/">'
+        b'<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+        b'<rdf:Description xmlns:c2pa="http://c2pa.org/" xmlns:iptcExt="http://iptc.org/std/Iptc4xmpExt/2008-02-29/">'
+        b'<c2pa:claim_generator>Leica M11-P Hardware C2PA</c2pa:claim_generator>'
+        b'<c2pa:action>c2pa.captured</c2pa:action>'
+        b'<iptcExt:DigitalSourceType>http://cv.iptc.org/newscodes/digitalsourcetype/digitalCapture</iptcExt:DigitalSourceType>'
+        b'</rdf:Description></rdf:RDF></x:xmpmeta>'
+    )
+    result = c2pa_engine.verify_c2pa_manifest(b"\xff\xd8\xff\xe1\x02\x00" + xmp_hw + b"\xff\xd9", "leica_photo.jpg")
+    assert result["has_c2pa"] is True
+    assert result["verdict"] == "HARDWARE_ORIGINAL"
+    assert result["status"] == "verified_authentic"
+    assert result["risk_discount"] < 0
+
+
+def test_c2pa_stripped_remnants():
+    stripped_payload = b"\xff\xd8" + b"urn:c2pa:manifest:uuid:9999-aaaa contentcredentials" + b"\xff\xd9"
+    result = c2pa_engine.verify_c2pa_manifest(stripped_payload, "reencoded.jpg")
+    assert result["has_c2pa"] is False
+    assert result["verdict"] == "STRIPPED_REMNANT"
+    assert result["status"] == "stripped"
+
+
+# ─── Engine D: PRNU Sensor Fingerprinting & Bayer CFA Tests ─────────────────
+
+from app.cv_engine import prnu_fingerprint_score
+from scipy.ndimage import uniform_filter
+
+
+def test_prnu_camera_sensor_bayer_detection():
+    rng = np.random.default_rng(77)
+    h, w = 128, 128
+    base = uniform_filter(rng.uniform(60, 180, (h, w)), size=8).astype(np.float32)
+    # Inject synthetic Bayer CFA 2x2 grid + PRNU noise floor
+    bayer = np.tile([[1.2, -0.6], [-0.6, 1.0]], (h // 2, w // 2))
+    simulated_camera = np.clip(base + bayer * 3.0 + rng.normal(0, 3.5, (h, w)), 0, 255).astype(np.uint8)
+
+    buf = io.BytesIO()
+    Image.fromarray(simulated_camera).save(buf, format="PNG")
+    result = prnu_fingerprint_score(buf.getvalue())
+
+    assert "prnu_risk" in result
+    assert "sensor_verdict" in result
+    assert "bayer_cfa_periodicity" in result
+    assert result["bayer_cfa_periodicity"] > 0.05
+    assert result["noise_std"] >= 2.0
+    assert result["sensor_noise_preview"] is not None
+    assert result["sensor_noise_preview"].startswith("data:image/png;base64,")
+
+
+def test_prnu_synthetic_latent_detection():
+    rng = np.random.default_rng(99)
+    h, w = 128, 128
+    # Oversmoothed image simulating AI diffusion output with zero camera sensor noise
+    smooth_ai = uniform_filter(rng.uniform(80, 160, (h, w)), size=16).astype(np.uint8)
+
+    buf = io.BytesIO()
+    Image.fromarray(smooth_ai).save(buf, format="PNG")
+    result = prnu_fingerprint_score(buf.getvalue())
+
+    assert result["prnu_risk"] >= 35
+    assert result["noise_std"] < 2.0
+    assert result["bayer_cfa_periodicity"] < 0.05
+    assert any("PRNU absent" in s or "Depressed" in s or "Absent Bayer" in s for s in result["prnu_signals"])
+
+
+def test_prnu_tiny_image_guard():
+    tiny = np.zeros((16, 16), dtype=np.uint8)
+    buf = io.BytesIO()
+    Image.fromarray(tiny).save(buf, format="PNG")
+    result = prnu_fingerprint_score(buf.getvalue())
+
+    assert result["prnu_risk"] == 5
+    assert result["sensor_verdict"] == "UNDETERMINED"

@@ -92,6 +92,11 @@ class AudioVerifyResponse(BaseModel):
     cepstral_delta_variance: Optional[float] = None
     subband_highfreq_ratio: Optional[float] = None
     jitter_pct: Optional[float] = None
+    shimmer_pct: Optional[float] = None
+    spectral_flux: Optional[float] = None
+    vocoder_architecture: Optional[str] = None
+    frequency_spectrum: Optional[list[float]] = None
+    waveform_envelope: Optional[list[float]] = None
     vocoder_signals: Optional[list[str]] = None
     scan_id: Optional[int] = None
 

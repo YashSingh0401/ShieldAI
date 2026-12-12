@@ -242,17 +242,20 @@ def detect_ai_generation(image_bytes: bytes, filename: str, metadata: dict) -> t
 
 def prnu_fingerprint_score(image_bytes: bytes) -> dict:
     """
-    Photo Response Non-Uniformity (PRNU) + DCT analysis.
+    Photo Response Non-Uniformity (PRNU) & Sensor Fingerprint Engine (Engine D).
 
-    Every real camera sensor has unique pixel-level fixed-pattern noise (FPN)
-    caused by manufacturing imperfections. AI-generated images have ZERO camera
-    noise — they are synthesised from a latent space and produce statistically
-    flat high-frequency residuals.
+    Every physical CMOS/CCD camera sensor has unique micro-imperfections in the silicon substrate
+    (Fixed Pattern Noise & PRNU) and interpolates colors through a physical Bayer Color Filter Array (CFA).
+    AI diffusion/GAN models generate pixels from a smooth latent space without physical sensor noise or
+    hardware Bayer demosaicing artifacts.
 
-    Steps:
-      1. Estimate noise residual via Gaussian denoising subtraction.
-      2. DWT HH-subband spatial anisotropy (real sensors → row/col stripes).
-      3. DCT AC coefficient histogram entropy (real JPEG → comb pattern; AI → flat).
+    Forensic Steps:
+      1. High-frequency sensor noise extraction via 2D local mean subtraction & wavelet residual.
+      2. Bayer CFA Demosaicing Periodicity: Detects the 2-pixel periodic harmonic peak in the 2D FFT autocorrelation.
+      3. Peak-to-Correlation Energy (PCE): Measures autocorrelation peak sharpness vs background noise floor.
+      4. Wavelet subband spatial anisotropy (DWT HH row vs col sensor striping).
+      5. DCT AC histogram distribution entropy (JPEG quantization comb vs flat latent distribution).
+      6. Base64 sensor noise texture preview for visual inspection.
     """
     try:
         from scipy.ndimage import uniform_filter
@@ -268,21 +271,54 @@ def prnu_fingerprint_score(image_bytes: bytes) -> dict:
         arr = np.asarray(img, dtype=np.float32)
         h, w = arr.shape
         if h < 32 or w < 32:
-            return {"prnu_risk": 5, "prnu_signals": ["Image too small for PRNU analysis."]}
+            return {
+                "prnu_risk": 5,
+                "sensor_verdict": "UNDETERMINED",
+                "noise_std": 0.0,
+                "bayer_cfa_periodicity": 0.0,
+                "pce": 0.0,
+                "spatial_anisotropy": 1.0,
+                "dct_histogram_entropy": 0.0,
+                "sensor_noise_preview": None,
+                "prnu_signals": ["Image too small for sensor fingerprint analysis."],
+            }
 
-        # Step 1: Noise residual
-        local_mean = uniform_filter(arr, size=7)
+        # Step 1: High-frequency noise residual
+        local_mean = uniform_filter(arr, size=5)
         noise = arr - local_mean
         noise_std = float(np.std(noise))
         noise_mean = float(np.mean(np.abs(noise)))
 
-        # Step 2: DWT spatial anisotropy
+        # Step 2: 2D FFT Autocorrelation & Bayer CFA Demosaicing Analysis
+        ch, cw = min(h, 128), min(w, 128)
+        cy, cx = h // 2, w // 2
+        patch = noise[cy - ch // 2 : cy + ch // 2, cx - cw // 2 : cx + cw // 2]
+        patch_centered = patch - np.mean(patch)
+
+        f = np.fft.fft2(patch_centered)
+        corr = np.real(np.fft.ifft2(f * np.conj(f)))
+        corr = np.fft.fftshift(corr)
+
+        my, mx = corr.shape[0] // 2, corr.shape[1] // 2
+        c0 = float(corr[my, mx])
+
+        # Neighbors at radius 1, 2, 3
+        c1 = float(corr[my, mx + 1] + corr[my, mx - 1] + corr[my + 1, mx] + corr[my - 1, mx]) / 4.0
+        c2 = float(corr[my, mx + 2] + corr[my, mx - 2] + corr[my + 2, mx] + corr[my - 2, mx]) / 4.0
+        c3 = float(corr[my, mx + 3] + corr[my, mx - 3] + corr[my + 3, mx] + corr[my - 3, mx]) / 4.0
+
+        # In physical Bayer CFA demosaicing, c2 forms a distinct harmonic peak above monotonic interpolation
+        expected_c2 = (c1 + c3) / 2.0
+        bayer_cfa_periodicity = float((c2 - expected_c2) / (abs(c0) + 1e-9))
+        pce = float((c0 ** 2) / (np.mean(corr ** 2) + 1e-9))
+
+        # Step 3: DWT spatial anisotropy
         _, (cH, cV, cD) = pywt.dwt2(arr, "haar")
         hh_row_var = float(np.var(np.mean(np.abs(cD), axis=1)))
         hh_col_var = float(np.var(np.mean(np.abs(cD), axis=0)))
-        spatial_anisotropy = hh_row_var / (hh_col_var + 1e-9)
+        spatial_anisotropy = float(hh_row_var / (hh_col_var + 1e-9))
 
-        # Step 3: Fast vectorized DCT histogram entropy
+        # Step 4: Fast vectorized DCT histogram entropy
         h_blocks = h // 8
         w_blocks = w // 8
         if h_blocks > 0 and w_blocks > 0:
@@ -299,47 +335,100 @@ def prnu_fingerprint_score(image_bytes: bytes) -> dict:
         else:
             hist_entropy = 6.0
 
-        # Scoring
+        # Step 5: Generate base64 sensor noise texture preview (96x96 central patch)
+        sensor_noise_preview = None
+        try:
+            pw, ph = min(w, 96), min(h, 96)
+            np_crop = noise[cy - ph // 2 : cy + ph // 2, cx - pw // 2 : cx + pw // 2]
+            amplified = np.clip(128.0 + np_crop * 7.0, 0, 255).astype(np.uint8)
+            preview_img = Image.fromarray(amplified)
+            buf = io.BytesIO()
+            preview_img.save(buf, format="PNG")
+            sensor_noise_preview = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("utf-8")
+        except Exception:
+            pass
+
+        # Step 6: Multi-layer Forensic Scoring
         prnu_risk = 5
         prnu_signals = []
 
-        if noise_std < 1.5:
+        if noise_std < 1.4:
             prnu_risk += 35
-            prnu_signals.append("Near-zero sensor noise residual (PRNU absent) — characteristic of AI-generated synthesis.")
-        elif noise_std < 3.5:
+            prnu_signals.append(f"Near-zero sensor noise residual ({noise_std:.2f} std) — characteristic of AI-generated synthesis from latent space.")
+        elif noise_std < 2.5:
             prnu_risk += 15
-            prnu_signals.append("Very low high-frequency noise floor — possible AI upscaling or aggressive denoising.")
+            prnu_signals.append(f"Depressed high-frequency noise floor ({noise_std:.2f} std) — possible neural upscaling or heavy denoising.")
+        else:
+            prnu_signals.append(f"Natural sensor noise floor ({noise_std:.2f} std) consistent with physical camera sensor.")
 
-        if 0.85 < spatial_anisotropy < 1.15:
-            prnu_risk += 20
-            prnu_signals.append("Isotropic DWT high-frequency energy (no row/column sensor pattern) — consistent with neural synthesis.")
+        if bayer_cfa_periodicity < 0.02:
+            prnu_risk += 25
+            prnu_signals.append(f"Absent Bayer CFA demosaicing periodicity ({bayer_cfa_periodicity:.3f}) — image lacks hardware optical color filter array interpolation.")
+        elif bayer_cfa_periodicity > 0.15:
+            prnu_risk = max(5, prnu_risk - 15)
+            prnu_signals.append(f"Bayer CFA demosaicing periodicity confirmed ({bayer_cfa_periodicity:.3f}) — authentic physical camera sensor grid signature.")
+        else:
+            prnu_signals.append(f"Weak CFA demosaicing index ({bayer_cfa_periodicity:.3f}) — typical of heavily compressed or resaved optical capture.")
+
+        if 0.88 < spatial_anisotropy < 1.12:
+            prnu_risk += 15
+            prnu_signals.append(f"Isotropic DWT high-frequency distribution ({spatial_anisotropy:.2f}) — characteristic of neural generator without sensor striping.")
 
         if hist_entropy > 5.5:
-            prnu_risk += 20
-            prnu_signals.append("Flat DCT AC coefficient distribution — absent JPEG double-quantisation comb pattern.")
+            prnu_risk += 15
+            prnu_signals.append(f"Flat DCT AC coefficient distribution ({hist_entropy:.2f}) — absent camera JPEG quantization comb pattern.")
 
         if noise_mean < 0.8:
-            prnu_risk += 15
-            prnu_signals.append("Abnormally smooth image regions — neural diffusion denoising signature detected.")
+            prnu_risk += 10
+            prnu_signals.append(f"Abnormally smooth pixel regions ({noise_mean:.2f}) — neural diffusion denoising signature detected.")
 
-        prnu_risk = min(95, max(5, prnu_risk))
-        if not prnu_signals:
-            prnu_signals.append("PRNU sensor pattern analysis consistent with a real camera capture.")
+        prnu_risk = int(np.clip(prnu_risk, 5, 95))
+
+        # Determine Verdict
+        if prnu_risk >= 50:
+            sensor_verdict = "SYNTHETIC_LATENT_SPACE"
+        elif bayer_cfa_periodicity > 0.12 and noise_std >= 2.5:
+            sensor_verdict = "AUTHENTIC_CAMERA_SENSOR"
+        elif noise_std < 2.2:
+            sensor_verdict = "DENOISED_OR_SMOOTHED"
+        else:
+            sensor_verdict = "AUTHENTIC_CAMERA_SENSOR"
 
         return {
             "prnu_risk": prnu_risk,
+            "sensor_verdict": sensor_verdict,
             "noise_std": round(noise_std, 3),
+            "bayer_cfa_periodicity": round(bayer_cfa_periodicity, 3),
+            "pce": round(pce, 2),
             "spatial_anisotropy": round(spatial_anisotropy, 3),
             "dct_histogram_entropy": round(hist_entropy, 3),
+            "sensor_noise_preview": sensor_noise_preview,
             "prnu_signals": prnu_signals,
         }
     except ImportError:
         return {
             "prnu_risk": 5,
+            "sensor_verdict": "UNDETERMINED",
+            "noise_std": 0.0,
+            "bayer_cfa_periodicity": 0.0,
+            "pce": 0.0,
+            "spatial_anisotropy": 1.0,
+            "dct_histogram_entropy": 0.0,
+            "sensor_noise_preview": None,
             "prnu_signals": ["PRNU analysis requires scipy and PyWavelets (pip install scipy PyWavelets)."],
         }
     except Exception as e:
-        return {"prnu_risk": 5, "prnu_signals": [f"PRNU analysis error: {e}"]}
+        return {
+            "prnu_risk": 5,
+            "sensor_verdict": "ERROR",
+            "noise_std": 0.0,
+            "bayer_cfa_periodicity": 0.0,
+            "pce": 0.0,
+            "spatial_anisotropy": 1.0,
+            "dct_histogram_entropy": 0.0,
+            "sensor_noise_preview": None,
+            "prnu_signals": [f"PRNU analysis error: {e}"],
+        }
 
 
 # ─────────────────────────────────────────────────────────────────
@@ -399,16 +488,20 @@ def detect_invisible_watermark(image_bytes: bytes) -> dict:
 
     # Layer 2: C2PA / XMP content credentials
     try:
-        raw = image_bytes[:200000]
-        xmp_markers = [b"<x:xmpmeta", b"<rdf:RDF", b"c2pa", b"C2PA", b"ContentCredentials",
-                       b"photoshop:Source", b"<ai:"]
-        xmp_hits = sum(1 for m in xmp_markers if m in raw)
-        if xmp_hits >= 2:
+        from .c2pa_engine import verify_c2pa_manifest
+        c2pa_info = verify_c2pa_manifest(image_bytes)
+        result["c2pa"] = c2pa_info
+        if c2pa_info.get("has_c2pa"):
             result["watermark_detected"] = True
-            result["watermark_type"] = result["watermark_type"] or "C2PA Content Credential"
-            result["confidence"] = max(result["confidence"], 90)
+            result["watermark_type"] = f"C2PA Content Credential ({c2pa_info['verdict']})"
+            if c2pa_info.get("claim_generator"):
+                result["ai_tool_identified"] = c2pa_info["claim_generator"]
+            result["confidence"] = max(result["confidence"], c2pa_info.get("confidence", 90))
+            for detail in c2pa_info.get("validation_details", []):
+                result["watermark_signals"].append(detail)
+        elif c2pa_info.get("verdict") == "STRIPPED_REMNANT":
             result["watermark_signals"].append(
-                "C2PA / XMP content credentials found — image certified as AI-generated by Adobe Firefly, DALL-E 3, or equivalent."
+                "C2PA metadata remnants detected: manifest was likely stripped by intermediate platform."
             )
     except Exception:
         pass

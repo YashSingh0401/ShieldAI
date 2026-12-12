@@ -172,6 +172,54 @@ def generate_pdf_report(
 
     story.append(Spacer(1, 16))
 
+    # 4b. C2PA Content Credentials & Cryptographic Provenance (if present)
+    c2pa_data = payload.get("c2pa") if payload else None
+    if c2pa_data and c2pa_data.get("has_c2pa"):
+        story.append(Paragraph("C2PA Content Credentials & Cryptographic Provenance", section_heading))
+        c2pa_rows = [
+            [Paragraph("Verdict:", bold_body), Paragraph(str(c2pa_data.get("verdict", "N/A")), body_style),
+             Paragraph("Claim Tool:", bold_body), Paragraph(str(c2pa_data.get("claim_generator") or "Unspecified"), body_style)],
+            [Paragraph("Signer / Issuer:", bold_body), Paragraph(str(c2pa_data.get("issuer") or "Embedded Manifest"), body_style),
+             Paragraph("Cert Valid:", bold_body), Paragraph(str(c2pa_data.get("certificate_valid", "Unverified")), body_style)],
+        ]
+        if c2pa_data.get("digital_source_label"):
+            c2pa_rows.append([
+                Paragraph("Digital Source:", bold_body), Paragraph(str(c2pa_data.get("digital_source_label")), body_style),
+                Paragraph("Confidence:", bold_body), Paragraph(f"{c2pa_data.get('confidence', 0)}%", body_style),
+            ])
+        c2pa_table = Table(c2pa_rows, colWidths=[110, 155, 110, 155])
+        c2pa_table.setStyle(TableStyle([
+            ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor('#f0fdf4' if c2pa_data.get("verdict") == "HARDWARE_ORIGINAL" else '#f8fafc')),
+            ('BOX', (0, 0), (-1, -1), 0.5, colors.HexColor('#cbd5e1')),
+            ('INNERGRID', (0, 0), (-1, -1), 0.5, colors.HexColor('#e2e8f0')),
+            ('PADDING', (0, 0), (-1, -1), 5),
+        ]))
+        story.append(c2pa_table)
+        story.append(Spacer(1, 16))
+
+    # 4c. PRNU Camera Sensor Fingerprint (if present)
+    prnu_data = payload.get("prnu") if payload else None
+    if prnu_data and isinstance(prnu_data, dict) and "prnu_risk" in prnu_data:
+        story.append(Paragraph("PRNU Sensor Fingerprinting & Bayer CFA Analysis", section_heading))
+        sensor_verdict = prnu_data.get("sensor_verdict") or ("Camera Consistent" if prnu_data.get("prnu_risk", 5) <= 30 else "Synthetic Suspect")
+        prnu_rows = [
+            [Paragraph("Sensor Verdict:", bold_body), Paragraph(str(sensor_verdict), body_style),
+             Paragraph("PRNU Risk:", bold_body), Paragraph(f"{prnu_data.get('prnu_risk', 5)}%", body_style)],
+            [Paragraph("Noise Std (σ):", bold_body), Paragraph(str(prnu_data.get("noise_std", "N/A")), body_style),
+             Paragraph("Bayer CFA Index:", bold_body), Paragraph(str(prnu_data.get("bayer_cfa_periodicity", "N/A")), body_style)],
+            [Paragraph("Correlation Energy (PCE):", bold_body), Paragraph(str(prnu_data.get("pce", "N/A")), body_style),
+             Paragraph("Spatial Anisotropy:", bold_body), Paragraph(str(prnu_data.get("spatial_anisotropy", "N/A")), body_style)],
+        ]
+        prnu_table = Table(prnu_rows, colWidths=[110, 155, 110, 155])
+        prnu_table.setStyle(TableStyle([
+            ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor('#f0fdf4' if prnu_data.get("prnu_risk", 5) <= 30 else '#fff1f2')),
+            ('BOX', (0, 0), (-1, -1), 0.5, colors.HexColor('#cbd5e1')),
+            ('INNERGRID', (0, 0), (-1, -1), 0.5, colors.HexColor('#e2e8f0')),
+            ('PADDING', (0, 0), (-1, -1), 5),
+        ]))
+        story.append(prnu_table)
+        story.append(Spacer(1, 16))
+
     # 5. Metadata / Technical Attributes (if present)
     meta_dict = {}
     if payload and isinstance(payload.get("metadata"), dict):

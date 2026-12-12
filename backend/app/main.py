@@ -64,6 +64,7 @@ from .schemas import (
     GoogleAuthRequest, AuthResponse, ImageUrlVerifyRequest
 )
 from .cv_engine import perform_ela, extract_exif, detect_ai_generation, prnu_fingerprint_score, detect_invisible_watermark
+from .c2pa_engine import verify_c2pa_manifest
 from .url_engine import analyze_url, semantic_phish_score, ct_log_threat_intel
 from .video_engine import analyze_video
 from .audio_engine import analyze_audio
@@ -451,11 +452,33 @@ def _process_image(image_bytes: bytes, filename: str):
     except Exception as e:
         prnu = {"prnu_risk": 5, "prnu_signals": [f"PRNU error: {e}"]}
 
-    # Engine G — Invisible watermark / C2PA
+    # Engine G — C2PA Manifest Verification & Invisible Watermark
+    try:
+        c2pa = verify_c2pa_manifest(image_bytes, filename)
+    except Exception as e:
+        c2pa = {
+            "has_c2pa": False,
+            "verdict": "UNSIGNED_MEDIA",
+            "status": "none",
+            "confidence": 0,
+            "claim_generator": None,
+            "digital_source_type": None,
+            "digital_source_label": None,
+            "actions": [],
+            "ingredients": [],
+            "issuer": None,
+            "signer": None,
+            "certificate_valid": None,
+            "validation_details": [f"C2PA error: {e}"],
+            "manifest_box_types": [],
+            "risk_discount": 0,
+        }
+
     try:
         watermark = detect_invisible_watermark(image_bytes)
+        watermark["c2pa"] = c2pa
     except Exception as e:
-        watermark = {"watermark_detected": False, "watermark_signals": [f"Watermark error: {e}"], "confidence": 0}
+        watermark = {"watermark_detected": False, "watermark_signals": [f"Watermark error: {e}"], "confidence": 0, "c2pa": c2pa}
 
     # Engine A — CLIP semantic coherence (gated by ENABLE_CLIP env)
     enable_clip = os.getenv("ENABLE_CLIP", "").strip().lower() in ("1", "true", "yes", "on")
@@ -472,7 +495,7 @@ def _process_image(image_bytes: bytes, filename: str):
         else:
             clip = {"coherence_score": 0.5, "incoherence_risk": 5, "is_incoherent": False, "probe_results": [], "clip_signals": ["CLIP analysis unavailable."], "clip_available": False}
 
-    return metadata, ela_b64, risk_score, anomalies, is_ai_generated, ai_probability, ai_indicators, prnu, watermark, clip
+    return metadata, ela_b64, risk_score, anomalies, is_ai_generated, ai_probability, ai_indicators, prnu, watermark, clip, c2pa
 
 
 @app.post("/verify/image")
@@ -499,6 +522,7 @@ async def verify_image(
             prnu,
             watermark,
             clip,
+            c2pa,
         ) = await asyncio.to_thread(_process_image, image_bytes, file.filename)
 
         try:
@@ -534,6 +558,19 @@ async def verify_image(
             if not any(tool in software.lower() for tool in ["photoshop", "gimp", "adobe", "canva", "pixlr"]):
                 risk_score = int(risk_score * 0.6)
 
+        # C2PA Provenance Weighting
+        if c2pa.get("verdict") == "HARDWARE_ORIGINAL":
+            risk_score = max(5, int(risk_score * 0.45))
+            anomalies.append(f"C2PA Provenance Verified: Hardware optical sensor capture ({c2pa.get('claim_generator') or c2pa.get('issuer') or 'Camera Sensor'}).")
+        elif c2pa.get("verdict") == "GENERATIVE_AI":
+            is_ai_generated = True
+            ai_probability = max(ai_probability, 96.0)
+            risk_score = max(risk_score, 85)
+            anomalies.append(f"C2PA Provenance Verified: Certified synthetic AI media ({c2pa.get('claim_generator') or 'Generative Tool'}).")
+        elif c2pa.get("verdict") == "TAMPERED_MANIFEST":
+            risk_score = max(risk_score, 88)
+            anomalies.append("C2PA Integrity Failure: Broken signature hash or corrupted assertion store.")
+
         # Weighted secondary fusion (PRNU + watermark) — does not override ELA verdict
         # Only boost if PRNU indicates synthetic suspicion or watermark present (avoid +1 on clean tiny images)
         _prnu_risk = int(prnu.get("prnu_risk", 5)) if isinstance(prnu, dict) else 5
@@ -541,7 +578,7 @@ async def verify_image(
         # prnu_risk 5 is baseline (no evidence) — don't boost. 20+ is synthetic suspect.
         if _prnu_risk > 15:
             _secondary_boost += int(_prnu_risk * 0.25)
-        if isinstance(watermark, dict) and watermark.get("watermark_detected"):
+        if isinstance(watermark, dict) and watermark.get("watermark_detected") and c2pa.get("verdict") != "HARDWARE_ORIGINAL":
             _secondary_boost += 10
         if _secondary_boost:
             risk_score = min(98, max(5, risk_score + _secondary_boost))
@@ -574,6 +611,7 @@ async def verify_image(
             "prnu": prnu,
             "watermark": watermark,
             "clip_coherence": clip,
+            "c2pa": c2pa,
         }
 
         scan_id = save_scan_history(
@@ -638,6 +676,7 @@ async def verify_image_url(
         prnu,
         watermark,
         clip,
+        c2pa,
     ) = await asyncio.to_thread(_process_image, image_bytes, filename)
 
     try:
@@ -672,12 +711,25 @@ async def verify_image_url(
         if not any(tool in software.lower() for tool in ["photoshop", "gimp", "adobe", "canva", "pixlr"]):
             risk_score = int(risk_score * 0.6)
 
+    # C2PA Provenance Weighting
+    if c2pa.get("verdict") == "HARDWARE_ORIGINAL":
+        risk_score = max(5, int(risk_score * 0.45))
+        anomalies.append(f"C2PA Provenance Verified: Hardware optical sensor capture ({c2pa.get('claim_generator') or c2pa.get('issuer') or 'Camera Sensor'}).")
+    elif c2pa.get("verdict") == "GENERATIVE_AI":
+        is_ai_generated = True
+        ai_probability = max(ai_probability, 96.0)
+        risk_score = max(risk_score, 85)
+        anomalies.append(f"C2PA Provenance Verified: Certified synthetic AI media ({c2pa.get('claim_generator') or 'Generative Tool'}).")
+    elif c2pa.get("verdict") == "TAMPERED_MANIFEST":
+        risk_score = max(risk_score, 88)
+        anomalies.append("C2PA Integrity Failure: Broken signature hash or corrupted assertion store.")
+
     # Weighted secondary fusion (PRNU + watermark) — only if synthetic evidence
     _prnu_risk = int(prnu.get("prnu_risk", 5)) if isinstance(prnu, dict) else 5
     _secondary_boost = 0
     if _prnu_risk > 15:
         _secondary_boost += int(_prnu_risk * 0.25)
-    if isinstance(watermark, dict) and watermark.get("watermark_detected"):
+    if isinstance(watermark, dict) and watermark.get("watermark_detected") and c2pa.get("verdict") != "HARDWARE_ORIGINAL":
         _secondary_boost += 10
     if _secondary_boost:
         risk_score = min(98, max(5, risk_score + _secondary_boost))
@@ -711,6 +763,7 @@ async def verify_image_url(
         "prnu": prnu,
         "watermark": watermark,
         "clip_coherence": clip,
+        "c2pa": c2pa,
     }
 
     scan_id = save_scan_history(

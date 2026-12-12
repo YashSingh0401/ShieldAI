@@ -158,17 +158,72 @@ def _sfm_highband(samples: np.ndarray, sr: int = 16000) -> float:
     except Exception:
         return 0.25
 
+def _compute_frequency_spectrum(samples: np.ndarray, sr: int = 16000, n_bins: int = 48) -> list:
+    """Computes log-spaced frequency energy bins (0-8000 Hz) normalized to 0-100 for frontend visualization."""
+    try:
+        if samples is None or samples.size < 256:
+            return [50.0] * n_bins
+        s = samples.astype(np.float64)
+        if np.max(np.abs(s)) > 1.0:
+            s = s / 32768.0
+        n = s.size
+        mag = np.abs(np.fft.rfft(s * np.hanning(n))) ** 2 + 1e-12
+        freqs = np.fft.rfftfreq(n, d=1.0 / sr)
+        max_freq = min(float(sr / 2.0), 8000.0)
+        edges = np.geomspace(50, max_freq, n_bins + 1)
+        raw_bars = []
+        for i in range(n_bins):
+            mask = (freqs >= edges[i]) & (freqs < edges[i + 1])
+            val = float(np.mean(mag[mask])) if np.any(mask) else 1e-12
+            db = 10.0 * np.log10(max(val, 1e-12))
+            raw_bars.append(db)
+        min_db, max_db = min(raw_bars), max(raw_bars)
+        if max_db > min_db + 1e-4:
+            return [
+                round(float(np.clip(5.0 + 95.0 * (v - min_db) / (max_db - min_db), 5.0, 100.0)), 1)
+                for v in raw_bars
+            ]
+        return [50.0] * n_bins
+    except Exception:
+        return [50.0] * n_bins
+
+
+def _compute_waveform_envelope(samples: np.ndarray, n_points: int = 80) -> list:
+    """Downsamples audio waveform into normalized peak amplitudes for timeline visualization."""
+    try:
+        if samples is None or samples.size < n_points:
+            return [10.0] * n_points
+        s = np.abs(samples.astype(np.float64))
+        max_val = np.max(s)
+        if max_val > 0:
+            s = s / max_val
+        n = s.size
+        chunk_size = max(1, n // n_points)
+        env = []
+        for i in range(n_points):
+            chunk = s[i * chunk_size : (i + 1) * chunk_size]
+            if chunk.size > 0:
+                p = float(np.mean(chunk)) * 100.0
+                env.append(round(float(np.clip(p, 4.0, 100.0)), 1))
+            else:
+                env.append(4.0)
+        return env
+    except Exception:
+        return [10.0] * n_points
+
+
 def detect_voice_clone_advanced(samples: np.ndarray, sample_rate: int = 16000) -> dict:
     """
-    AASIST-inspired pure-DSP voice clone detector (no external model weights).
+    AASIST-inspired pure-DSP voice clone and synthetic vocoder detector.
 
-    Layers:
+    Forensic Layers:
       1. Cepstral Liftering Residual — vocoders produce unnaturally smooth MFCC trajectories.
-      2. Harmonic-to-Noise Ratio (HNR) — real voice 15-25 dB; vocoders >30 or <8.
-      3. Sub-band Energy Distribution — TTS over-generates 6-8 kHz.
-      4. Glottal Pulse Irregularity (jitter) — real 0.3-1.5%, vocoders ~0.
-
-    Returns {voice_clone_risk, hnr_db, cepstral_delta_variance, subband_highfreq_ratio, jitter_pct, vocoder_signals[]}
+      2. Harmonic-to-Noise Ratio (HNR) — natural human voice 15-25 dB; vocoders >30 or <8.
+      3. Sub-band Energy Distribution — TTS models over-generate energy in the 6-8 kHz band.
+      4. Glottal Jitter (Frequency Perturbation) — natural vocal cords 0.3-1.5%; vocoders near-zero.
+      5. Glottal Shimmer (Amplitude Perturbation) — natural vocal cords 1.2-4.8%; vocoders unnaturally flat.
+      6. Spectral Flux — evaluates inter-frame transition smoothness across phonemes.
+      7. Model Architecture Fingerprinting — attributes signatures to GAN/Diffusion vs human phonation.
     """
     try:
         if samples is None or samples.size < 1600:
@@ -178,6 +233,9 @@ def detect_voice_clone_advanced(samples: np.ndarray, sample_rate: int = 16000) -
                 "cepstral_delta_variance": 0.0,
                 "subband_highfreq_ratio": 0.0,
                 "jitter_pct": 0.0,
+                "shimmer_pct": 0.0,
+                "spectral_flux": 0.0,
+                "vocoder_architecture": "Unavailable (Insufficient Samples)",
                 "vocoder_signals": ["Insufficient samples for voice clone analysis."],
             }
 
@@ -211,13 +269,11 @@ def detect_voice_clone_advanced(samples: np.ndarray, sample_rate: int = 16000) -
             cepstral_delta_variance = 0.0
 
         # ── 2. HNR via autocorrelation peak ─────────────────────────
-        # Use middle 1-2 sec for stability
         mid = s[max(0, n//2 - sr): min(n, n//2 + sr)]
         if mid.size < sr//2:
             mid = s
         mid = mid - np.mean(mid)
         mid = mid / (np.max(np.abs(mid)) + 1e-9)
-        # Normalized autocorrelation
         try:
             corr = np.correlate(mid, mid, mode='full')
             corr = corr[len(corr)//2:]
@@ -238,7 +294,6 @@ def detect_voice_clone_advanced(samples: np.ndarray, sample_rate: int = 16000) -
 
         # ── 3. Sub-band energy 6-8 kHz ratio ──────────────────────
         try:
-            # Zero-pad to next pow2 for stable bins
             mag_full = np.abs(np.fft.rfft(s * np.hanning(n))) ** 2 + 1e-12
             freqs = np.fft.rfftfreq(n, d=1.0/sr)
             total_energy = float(np.sum(mag_full))
@@ -248,13 +303,12 @@ def detect_voice_clone_advanced(samples: np.ndarray, sample_rate: int = 16000) -
         except Exception:
             subband_highfreq_ratio = 0.05
 
-        # ── 4. Glottal jitter (pulse interval irregularity) ───────
+        # ── 4. Glottal Jitter & Shimmer (pulse micro-perturbations) ──
+        jitter_pct = 0.0
+        shimmer_pct = 0.0
         try:
-            # Find positive peaks above 0.25*max
             thresh = 0.25 * np.max(np.abs(s))
-            # Simple peak picker: local maxima
-            # Use 5ms min spacing (80 samples @16k)
-            min_dist = max(40, sr // 200)
+            min_dist = max(24, sr // 500)
             peaks = []
             for i in range(1, n-1):
                 if s[i] > thresh and s[i] > s[i-1] and s[i] > s[i+1]:
@@ -263,24 +317,68 @@ def detect_voice_clone_advanced(samples: np.ndarray, sample_rate: int = 16000) -
                     elif s[i] > s[peaks[-1]]:
                         peaks[-1] = i
             if len(peaks) >= 4:
-                intervals = np.diff(np.array(peaks, dtype=float))
+                # Sub-sample parabolic interpolation for precise pulse intervals
+                exact_peaks = []
+                for p in peaks:
+                    if 0 < p < n - 1:
+                        alpha, beta, gamma = s[p-1], s[p], s[p+1]
+                        denom = 2.0 * (alpha - 2.0 * beta + gamma)
+                        delta = (alpha - gamma) / denom if abs(denom) > 1e-9 else 0.0
+                        exact_peaks.append(float(p) + float(delta))
+                    else:
+                        exact_peaks.append(float(p))
+                intervals = np.diff(np.array(exact_peaks, dtype=float))
                 mean_iv = float(np.mean(intervals))
                 if mean_iv > 1e-6:
                     jitter_pct = float(np.std(intervals) / mean_iv * 100.0)
-                else:
-                    jitter_pct = 0.0
                 jitter_pct = float(np.clip(jitter_pct, 0, 10))
+
+                # Shimmer: amplitude perturbation between consecutive glottal pulses
+                peak_amps = np.abs(s[peaks])
+                mean_amp = float(np.mean(peak_amps))
+                if mean_amp > 1e-5:
+                    shimmer_pct = float(np.mean(np.abs(np.diff(peak_amps))) / mean_amp * 100.0)
+                shimmer_pct = float(np.clip(shimmer_pct, 0, 20))
             else:
-                # Fallback: zero-cross interval jitter
                 zc = np.where(np.diff(np.signbit(s).astype(int)) != 0)[0]
                 if len(zc) >= 6:
                     iv = np.diff(zc.astype(float))
                     jitter_pct = float(np.std(iv) / (np.mean(iv)+1e-9) * 100.0)
                     jitter_pct = float(np.clip(jitter_pct, 0, 10))
-                else:
-                    jitter_pct = 0.0
+                fr_len = 320
+                if n >= fr_len * 4:
+                    n_fr = min(20, n // fr_len)
+                    rms_fr = [float(np.sqrt(np.mean(s[k*fr_len:(k+1)*fr_len]**2))) for k in range(n_fr)]
+                    mean_rms = float(np.mean(rms_fr))
+                    if mean_rms > 1e-5:
+                        shimmer_pct = float(np.mean(np.abs(np.diff(rms_fr))) / mean_rms * 100.0)
+                        shimmer_pct = float(np.clip(shimmer_pct, 0, 20))
         except Exception:
             jitter_pct = 0.0
+            shimmer_pct = 0.0
+
+        # ── 5. Spectral Flux (transition dynamics) ──────────────
+        spectral_flux = 0.35
+        try:
+            frame_len = 512
+            hop_len = 256
+            n_fft_frames = max(2, (n - frame_len) // hop_len)
+            n_fft_frames = min(n_fft_frames, 60)
+            mags = []
+            for i in range(n_fft_frames):
+                seg = s[i * hop_len : i * hop_len + frame_len] * np.hanning(frame_len)
+                m = np.abs(np.fft.rfft(seg))
+                norm = np.linalg.norm(m)
+                if norm > 1e-9:
+                    m = m / norm
+                mags.append(m)
+            if len(mags) >= 2:
+                diffs = np.diff(np.array(mags), axis=0)
+                fluxes = np.sqrt(np.sum(diffs ** 2, axis=1))
+                spectral_flux = float(np.mean(fluxes))
+                spectral_flux = float(np.clip(spectral_flux, 0.0, 2.0))
+        except Exception:
+            spectral_flux = 0.35
 
         # ── Scoring ───────────────────────────────────────────────
         vocoder_signals = []
@@ -297,18 +395,21 @@ def detect_voice_clone_advanced(samples: np.ndarray, sample_rate: int = 16000) -
             vocoder_signals.append(f"Natural cepstral trajectory variation ({cepstral_delta_variance:.4f}).")
 
         # HNR
-        if hnr_db > 30:
+        if hnr_db > 28:
             risk += 25
-            vocoder_signals.append(f"Excessive HNR ({hnr_db:.1f} dB) — too-perfect harmonic structure (neural synthesis).")
+            vocoder_signals.append(f"Excessive HNR ({hnr_db:.1f} dB) — unnaturally pristine harmonic structure (neural vocoder synthesis).")
+        elif hnr_db > 24:
+            risk += 14
+            vocoder_signals.append(f"Elevated HNR ({hnr_db:.1f} dB) — unnaturally low noise floor (neural vocoder).")
         elif hnr_db < 8:
             risk += 20
             vocoder_signals.append(f"Degraded HNR ({hnr_db:.1f} dB) — noisy synthesis (GAN artifact).")
-        elif 15 <= hnr_db <= 25:
+        elif 14 <= hnr_db <= 24:
             vocoder_signals.append(f"Natural HNR ({hnr_db:.1f} dB) — human phonation range.")
         else:
             vocoder_signals.append(f"HNR {hnr_db:.1f} dB — borderline natural range.")
 
-        # Sub-band
+        # Sub-band 6-8 kHz
         if subband_highfreq_ratio > 0.18:
             risk += 20
             vocoder_signals.append(f"Elevated 6-8 kHz energy ratio ({subband_highfreq_ratio:.3f}) — TTS articulation over-generation.")
@@ -318,22 +419,54 @@ def detect_voice_clone_advanced(samples: np.ndarray, sample_rate: int = 16000) -
         else:
             vocoder_signals.append(f"Natural high-frequency roll-off ({subband_highfreq_ratio:.3f}).")
 
-        # Jitter
+        # Glottal Jitter
         if jitter_pct < 0.20:
             risk += 20
-            vocoder_signals.append(f"Near-zero glottal jitter ({jitter_pct:.3f}%) — perfectly periodic (vocoder).")
+            vocoder_signals.append(f"Near-zero glottal jitter ({jitter_pct:.3f}%) — unnatural pitch regularity (neural vocoder).")
         elif jitter_pct < 0.30:
             risk += 10
             vocoder_signals.append(f"Low jitter ({jitter_pct:.3f}%) — below human micro-tremor range (0.3-1.5%).")
         elif 0.3 <= jitter_pct <= 1.5:
             vocoder_signals.append(f"Natural glottal jitter ({jitter_pct:.3f}%) — human muscle tremor signature.")
         else:
-            # >1.5 can be natural expressive or GAN glitch — mild flag if >4
             if jitter_pct > 4.0:
                 risk += 8
                 vocoder_signals.append(f"High jitter ({jitter_pct:.3f}%) — irregular phonation (possible GAN artifact).")
 
+        # Glottal Shimmer
+        if shimmer_pct < 0.60:
+            risk += 18
+            vocoder_signals.append(f"Unnaturally flat glottal shimmer ({shimmer_pct:.2f}%) — synthetic pulse amplitude rigidity.")
+        elif shimmer_pct < 1.20:
+            risk += 10
+            vocoder_signals.append(f"Low glottal shimmer ({shimmer_pct:.2f}%) — borderline mechanical vocal fold amplitude.")
+        elif 1.20 <= shimmer_pct <= 4.80:
+            vocoder_signals.append(f"Natural glottal shimmer ({shimmer_pct:.2f}%) — human physiological amplitude perturbation.")
+        elif shimmer_pct > 7.0:
+            risk += 12
+            vocoder_signals.append(f"Elevated shimmer ({shimmer_pct:.2f}%) — irregular amplitude fluctuations (possible GAN artifact).")
+
+        # Spectral Flux
+        if spectral_flux < 0.18:
+            risk += 14
+            vocoder_signals.append(f"Suppressed spectral flux ({spectral_flux:.3f}) — oversmoothed inter-phoneme transitions.")
+        elif spectral_flux > 0.85:
+            risk += 10
+            vocoder_signals.append(f"Abrupt spectral flux ({spectral_flux:.3f}) — discontinuous phoneme concatenation.")
+
+        # Architecture Classification
         risk = int(np.clip(risk, 5, 95))
+        if risk >= 60:
+            if cepstral_delta_variance < 0.003 and (jitter_pct < 0.25 or shimmer_pct < 0.8):
+                architecture = "Neural Vocoder (HiFi-GAN / ElevenLabs Architecture)"
+            elif hnr_db > 28 or subband_highfreq_ratio > 0.16:
+                architecture = "Diffusion / Parametric Neural TTS"
+            else:
+                architecture = "Synthetic Vocoder Pattern Detected"
+        elif risk >= 45:
+            architecture = "Suspicious Acoustic Artifacts"
+        else:
+            architecture = "Authentic Human Phonation"
 
         return {
             "voice_clone_risk": risk,
@@ -341,6 +474,9 @@ def detect_voice_clone_advanced(samples: np.ndarray, sample_rate: int = 16000) -
             "cepstral_delta_variance": round(float(cepstral_delta_variance), 5),
             "subband_highfreq_ratio": round(float(subband_highfreq_ratio), 4),
             "jitter_pct": round(float(jitter_pct), 3),
+            "shimmer_pct": round(float(shimmer_pct), 2),
+            "spectral_flux": round(float(spectral_flux), 3),
+            "vocoder_architecture": architecture,
             "vocoder_signals": vocoder_signals,
         }
     except Exception as e:
@@ -350,6 +486,9 @@ def detect_voice_clone_advanced(samples: np.ndarray, sample_rate: int = 16000) -
             "cepstral_delta_variance": 0.0,
             "subband_highfreq_ratio": 0.0,
             "jitter_pct": 0.0,
+            "shimmer_pct": 0.0,
+            "spectral_flux": 0.0,
+            "vocoder_architecture": "Error",
             "vocoder_signals": [f"Voice clone analysis error: {e}"],
         }
 
@@ -406,6 +545,11 @@ def analyze_audio(filename: str, file_bytes: bytes) -> dict:
             "cepstral_delta_variance": 0.0,
             "subband_highfreq_ratio": 0.0,
             "jitter_pct": 0.0,
+            "shimmer_pct": 0.0,
+            "spectral_flux": 0.0,
+            "vocoder_architecture": "Unavailable (Decoding Error)",
+            "frequency_spectrum": [50.0] * 48,
+            "waveform_envelope": [0.0] * 80,
             "vocoder_signals": ["Analysis unavailable — decoding failed."],
         }
 
@@ -514,6 +658,10 @@ def analyze_audio(filename: str, file_bytes: bytes) -> dict:
     else:
         pitch_status = "Moderate Variation"
 
+    # Visualizer telemetry
+    frequency_spectrum = _compute_frequency_spectrum(samples, 16000, 48)
+    waveform_envelope = _compute_waveform_envelope(samples, 80)
+
     return {
         "is_clean": is_clean,
         "filename": filename,
@@ -531,5 +679,10 @@ def analyze_audio(filename: str, file_bytes: bytes) -> dict:
         "cepstral_delta_variance": float(vc.get("cepstral_delta_variance", 0.0)),
         "subband_highfreq_ratio": float(vc.get("subband_highfreq_ratio", 0.0)),
         "jitter_pct": float(vc.get("jitter_pct", 0.0)),
+        "shimmer_pct": float(vc.get("shimmer_pct", 0.0)),
+        "spectral_flux": float(vc.get("spectral_flux", 0.0)),
+        "vocoder_architecture": str(vc.get("vocoder_architecture", "Authentic Human Phonation")),
+        "frequency_spectrum": frequency_spectrum,
+        "waveform_envelope": waveform_envelope,
         "vocoder_signals": list(vc.get("vocoder_signals", [])),
     }

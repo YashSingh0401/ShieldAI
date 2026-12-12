@@ -485,7 +485,29 @@ def analyze_video(filename: str, file_bytes: bytes) -> dict:
                     risk_level = "Deepfake Suspect (Temporal Coherence)"
     except Exception:
         pass
-        
+
+    try:
+        from .c2pa_engine import verify_c2pa_manifest
+        c2pa = verify_c2pa_manifest(file_bytes, filename)
+    except Exception as e:
+        c2pa = {
+            "has_c2pa": False,
+            "verdict": "UNSIGNED_MEDIA",
+            "status": "none",
+            "confidence": 0,
+            "claim_generator": None,
+            "digital_source_type": None,
+            "digital_source_label": None,
+            "actions": [],
+            "ingredients": [],
+            "issuer": None,
+            "signer": None,
+            "certificate_valid": None,
+            "validation_details": [f"C2PA error: {e}"],
+            "manifest_box_types": [],
+            "risk_discount": 0,
+        }
+
     return {
         "is_clean": is_clean,
         "filename": filename,
@@ -495,4 +517,5 @@ def analyze_video(filename: str, file_bytes: bytes) -> dict:
         "timeline": timeline,
         "anomalies": anomalies,
         "temporal_coherence": temporal,
+        "c2pa": c2pa,
     }
