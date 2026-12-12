@@ -1,70 +1,63 @@
-import React, { useEffect, useState } from 'react';
+import { useId, useState, useEffect } from 'react';
+import { ChevronDown } from 'lucide-react';
 import './RiskScoreMeter.css';
 
-export default function RiskScoreMeter({ 
-  score = 0, 
-  size = 110, 
-  strokeWidth = 9, 
-  label = "Risk Index", 
-  breakdown = [] 
+export default function RiskScoreMeter({
+  score = null,
+  size = 104,
+  strokeWidth = 9,
+  label = 'Indicator score',
+  breakdown = [],
+  unavailable = false,
 }) {
-  const [animatedScore, setAnimatedScore] = useState(0);
-  const [showTooltip, setShowTooltip] = useState(false);
+  const [showBreakdown, setShowBreakdown] = useState(false);
+  const panelId = useId();
 
   useEffect(() => {
-    let start = 0;
-    const end = Math.min(100, Math.max(0, Math.round(score)));
-    if (end === 0) {
-      setAnimatedScore(0);
-      return;
-    }
-
-    const duration = 1000;
-    const startTime = performance.now();
-
-    const frame = (now) => {
-      const progress = Math.min(1, (now - startTime) / duration);
-      // easeOutCubic
-      const eased = 1 - Math.pow(1 - progress, 3);
-      setAnimatedScore(Math.round(start + (end - start) * eased));
-      if (progress < 1) {
-        requestAnimationFrame(frame);
+    if (!showBreakdown) return;
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        setShowBreakdown(false);
       }
     };
-    const reqId = requestAnimationFrame(frame);
-    return () => cancelAnimationFrame(reqId);
-  }, [score]);
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showBreakdown]);
+
+  const hasNumericScore =
+    !unavailable && typeof score === 'number' && Number.isFinite(score);
+  const clampedScore = hasNumericScore
+    ? Math.min(100, Math.max(0, Math.round(score)))
+    : 0;
 
   const radius = (size - strokeWidth) / 2;
   const circumference = 2 * Math.PI * radius;
-  const strokeDashoffset = circumference - (animatedScore / 100) * circumference;
+  const strokeDashoffset = hasNumericScore
+    ? circumference - (clampedScore / 100) * circumference
+    : circumference;
 
-  // Determine color based on score thresholds
-  let strokeColor = 'var(--success, #10b981)';
-  let glowColor = 'rgba(16, 185, 129, 0.25)';
-  let statusText = 'Low Risk';
+  let strokeColor = 'var(--text-muted)';
+  let statusText = 'Unavailable';
 
-  if (score >= 40 && score < 70) {
-    strokeColor = 'var(--warning, #f59e0b)';
-    glowColor = 'rgba(245, 158, 11, 0.25)';
-    statusText = 'Suspicious';
-  } else if (score >= 70) {
-    strokeColor = 'var(--danger, #ef4444)';
-    glowColor = 'rgba(239, 68, 68, 0.25)';
-    statusText = 'Critical Risk';
+  if (hasNumericScore) {
+    if (clampedScore >= 70) {
+      strokeColor = 'var(--danger, #ef4444)';
+      statusText = 'High';
+    } else if (clampedScore >= 35) {
+      strokeColor = 'var(--warning, #f59e0b)';
+      statusText = 'Elevated';
+    } else {
+      strokeColor = 'var(--success, #10b981)';
+      statusText = 'Low';
+    }
   }
+
+  const factors = Array.isArray(breakdown) ? breakdown.filter(Boolean) : [];
 
   return (
     <div className="risk-score-meter-wrapper">
-      <div 
-        className="meter-circle-container" 
-        style={{ width: size, height: size }}
-        onMouseEnter={() => setShowTooltip(true)}
-        onMouseLeave={() => setShowTooltip(false)}
-        tabIndex={0}
-      >
-        <svg width={size} height={size} className="meter-svg">
-          {/* Background Track */}
+      <div className="meter-circle-container" style={{ width: size, height: size }}>
+        <svg width={size} height={size} className="meter-svg" aria-hidden="true">
           <circle
             cx={size / 2}
             cy={size / 2}
@@ -72,52 +65,73 @@ export default function RiskScoreMeter({
             strokeWidth={strokeWidth}
             className="meter-track"
           />
-          {/* Animated Fill Arc */}
-          <circle
-            cx={size / 2}
-            cy={size / 2}
-            r={radius}
-            strokeWidth={strokeWidth}
-            stroke={strokeColor}
-            style={{
-              strokeDasharray: circumference,
-              strokeDashoffset: strokeDashoffset,
-              filter: `drop-shadow(0 0 6px ${glowColor})`
-            }}
-            className="meter-fill"
-          />
+          {hasNumericScore && (
+            <circle
+              cx={size / 2}
+              cy={size / 2}
+              r={radius}
+              strokeWidth={strokeWidth}
+              stroke={strokeColor}
+              style={{
+                strokeDasharray: circumference,
+                strokeDashoffset,
+              }}
+              className="meter-fill"
+            />
+          )}
         </svg>
 
-        {/* Center Score Readout */}
         <div className="meter-content">
           <span className="meter-number" style={{ color: strokeColor }}>
-            {animatedScore}
-            <span className="meter-percent">%</span>
+            {hasNumericScore ? (
+              <>
+                {clampedScore}
+                <span className="meter-percent">/100</span>
+              </>
+            ) : (
+              '—'
+            )}
           </span>
           <span className="meter-status">{statusText}</span>
         </div>
-
-        {/* Interactive Breakdown Tooltip (#12) */}
-        {breakdown && breakdown.length > 0 && showTooltip && (
-          <div className="score-breakdown-tooltip glass-card">
-            <div className="tooltip-header">
-              <span className="tooltip-title">Score Calculation Audit</span>
-              <span className="tooltip-badge" style={{ background: strokeColor }}>{score}%</span>
-            </div>
-            <p className="tooltip-sub">Heuristic signal contributions to overall risk:</p>
-            <ul className="breakdown-list">
-              {breakdown.map((item, idx) => (
-                <li key={idx} className="breakdown-item">
-                  <span className="factor-dot" style={{ background: strokeColor }}></span>
-                  <span className="factor-name">{item}</span>
-                </li>
-              ))}
-            </ul>
-          </div>
-        )}
       </div>
 
       {label && <span className="meter-label">{label}</span>}
+
+      {factors.length > 0 && (
+        <div className="meter-breakdown-control">
+          <button
+            type="button"
+            className="meter-breakdown-toggle"
+            aria-expanded={showBreakdown}
+            aria-controls={panelId}
+            onClick={() => setShowBreakdown((v) => !v)}
+          >
+            <span>Score factors ({factors.length})</span>
+            <ChevronDown
+              size={14}
+              className={showBreakdown ? 'chevron-rotated' : ''}
+              aria-hidden="true"
+            />
+          </button>
+
+          {showBreakdown && (
+            <div id={panelId} className="score-breakdown-panel">
+              <p className="tooltip-sub">
+                Heuristic indicator factors (not proof or calibrated probability):
+              </p>
+              <ul className="breakdown-list">
+                {factors.map((item, idx) => (
+                  <li key={idx} className="breakdown-item">
+                    <span className="factor-dot" style={{ background: strokeColor }} aria-hidden="true" />
+                    <span className="factor-name">{item}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }

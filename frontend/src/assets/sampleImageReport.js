@@ -1,0 +1,25 @@
+import sampleOriginal from './sample_splice_original.jpg';
+import sampleEla from './sample_splice_ela.jpg';
+
+export const SAMPLE_IMAGE_REPORT = {
+  is_sample: true,
+  is_clean: false,
+  filename: 'sample_splice_demo.jpg',
+  has_exif: false,
+  risk_score: 45,
+  risk_level: 'Potential Tampering Indicators',
+  original: sampleOriginal,
+  ela: sampleEla,
+  anomalies: [
+    'Non-uniform compression thresholds (high ELA density zones detected in localized splice region).',
+  ],
+  is_ai_generated: false,
+  ai_probability: 18,
+  ai_indicators: [],
+  metadata: {
+    'Camera Model': 'None (synthetic calibration sample)',
+    'Creator Software': 'None',
+    'Dimensions': '900 × 600',
+    'Source': 'Local bundled demo asset (no network request)',
+  },
+};

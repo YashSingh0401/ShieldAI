@@ -1,67 +1,82 @@
-import React, { useState, useRef } from 'react';
-import { Upload, Volume2, ShieldAlert, CheckCircle, ChevronRight, Play, Pause, AlertTriangle } from 'lucide-react';
+import { useState, useRef, useEffect } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { Volume2, Play, Pause, LogIn } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { api } from '../api/client.js';
+import { isGuestUser } from '../utils/authSession';
 import CertificateModal from '../components/CertificateModal';
+import ScanStatus from '../components/scanner/ScanStatus';
+import ResultSummary from '../components/scanner/ResultSummary';
+import { resolveScanOutcome } from '../utils/scanOutcome';
+import '../components/scanner/ScannerLayout.css';
 import './AudioVerify.css';
 
-export default function AudioVerify({ onVerify }) {
+export default function AudioVerify({ user, onVerify }) {
+  const navigate = useNavigate();
+  const guest = isGuestUser(user);
+
   const [dragActive, setDragActive] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [loadingStep, setLoadingStep] = useState(0);
+  const [scanError, setScanError] = useState(null);
+  const [lastFile, setLastFile] = useState(null);
   const [result, setResult] = useState(null);
+
   const [audioUrl, setAudioUrl] = useState(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [showCert, setShowCert] = useState(false);
   const audioRef = useRef(null);
 
+  useEffect(() => {
+    return () => {
+      if (audioUrl) URL.revokeObjectURL(audioUrl);
+    };
+  }, [audioUrl]);
+
   const exportJSON = () => {
     if (!result) return;
-    const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(result, null, 2));
+    const dataStr = 'data:text/json;charset=utf-8,' + encodeURIComponent(JSON.stringify(result, null, 2));
     const downloadAnchor = document.createElement('a');
-    downloadAnchor.setAttribute("href", dataStr);
-    downloadAnchor.setAttribute("download", `shieldAI_audio_report_${result.filename.replace(/\.[^/.]+$/, "")}.json`);
+    downloadAnchor.setAttribute('href', dataStr);
+    downloadAnchor.setAttribute(
+      'download',
+      `shieldAI_audio_report_${(result.filename || 'audio').replace(/\.[^/.]+$/, '')}.json`
+    );
     document.body.appendChild(downloadAnchor);
     downloadAnchor.click();
     downloadAnchor.remove();
+    toast.success('JSON report exported.');
   };
 
   const togglePlay = () => {
     if (!audioRef.current) return;
-    if (isPlaying) {
-      audioRef.current.pause();
-    } else {
+    if (audioRef.current.paused) {
       audioRef.current.play();
+      setIsPlaying(true);
+    } else {
+      audioRef.current.pause();
+      setIsPlaying(false);
     }
-    setIsPlaying(!isPlaying);
   };
 
   const handleFile = async (file) => {
     if (!file) return;
 
-    const url = URL.createObjectURL(file);
-    setAudioUrl(url);
+    setLastFile(file);
+    if (audioUrl) URL.revokeObjectURL(audioUrl);
+    setAudioUrl(URL.createObjectURL(file));
     setIsPlaying(false);
 
     setLoading(true);
-    setLoadingStep(0);
+    setScanError(null);
     setResult(null);
-
-    const steps = [
-      setTimeout(() => setLoadingStep(1), 300),
-      setTimeout(() => setLoadingStep(2), 650),
-    ];
 
     try {
       const data = await api.upload('/verify/audio', file);
-      steps.forEach(clearTimeout);
-      setLoadingStep(2);
       setResult(data);
-      setLoading(false);
-      toast.success(
-        data.is_clean ? "Audio verified: Natural prosody & voice" : `Tampering detected (${data.risk_score}% risk)`,
-        { icon: data.is_clean ? '🛡️' : '⚠️' }
-      );
+      const out = resolveScanOutcome('audio', data);
+      if (out.key === 'clean') toast.success(out.title);
+      else if (out.key === 'high') toast.error(out.title);
+      else toast(out.title);
 
       if (onVerify) {
         onVerify({
@@ -72,9 +87,14 @@ export default function AudioVerify({ onVerify }) {
         });
       }
     } catch (err) {
-      steps.forEach(clearTimeout);
-      console.error("Audio verification failed:", err);
-      toast.error(err.message || "Network error: Could not connect to the security backend.");
+      console.error('Audio verification failed:', err);
+      const msg =
+        err.isAuthError || err.status === 401
+          ? 'Sign in with Google to upload and check audio files.'
+          : err.message || 'Could not connect to the scan service.';
+      setScanError(msg);
+      toast.error(msg);
+    } finally {
       setLoading(false);
     }
   };
@@ -82,9 +102,9 @@ export default function AudioVerify({ onVerify }) {
   const handleDrag = (e) => {
     e.preventDefault();
     e.stopPropagation();
-    if (e.type === "dragenter" || e.type === "dragover") {
+    if (e.type === 'dragenter' || e.type === 'dragover') {
       setDragActive(true);
-    } else if (e.type === "dragleave") {
+    } else if (e.type === 'dragleave') {
       setDragActive(false);
     }
   };
@@ -98,15 +118,46 @@ export default function AudioVerify({ onVerify }) {
     }
   };
 
+  const hasPanel = Boolean(loading || scanError || result);
+  const outcome = result ? resolveScanOutcome('audio', result) : null;
+  const isUnavailable = outcome?.key === 'unavailable';
+
+  const extraChips = [];
+  if (result && !isUnavailable && typeof result.pitch_variation === 'number') {
+    extraChips.push(`Pitch variation: ${result.pitch_variation}% (${result.pitch_status || '—'})`);
+  }
+  if (result && result.vocoder_architecture && !isUnavailable) {
+    extraChips.push(result.vocoder_architecture);
+  }
+
   return (
-    <div className="audio-verify-container">
-      <header className="page-header animate-fade-in">
-        <h1 className="page-title">Audio Verify</h1>
-        <p className="page-subtitle">Analyse audio files for voice cloning, pitch anomalies, and synthetic speech patterns.</p>
+    <div className="scanner-page audio-verify-container">
+      <header className="page-header">
+        <h1 className="page-title">Check audio</h1>
+        <p className="page-subtitle">
+          Analyze audio files for prosody flatness, high-band compression cutoffs, and synthetic voice patterns. Accepts MP3, WAV, OGG, FLAC, and M4A up to 50 MB.
+        </p>
       </header>
 
-      <div className="verify-layout">
-        <div className="upload-column animate-fade-in cascade-2">
+      <div className={`scanner-grid ${hasPanel ? '' : 'single-column'}`}>
+        {/* Input Column */}
+        <div className="scanner-input-col">
+          {guest && (
+            <div className="guest-upload-notice" role="note">
+              <p>
+                <strong>Guest mode:</strong> Uploading audio for server-side acoustic analysis requires signing in with Google.
+              </p>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => navigate('/login', { state: { from: '/audio-verify' } })}
+              >
+                <LogIn size={14} aria-hidden="true" />
+                <span>Sign in</span>
+              </button>
+            </div>
+          )}
+
           <div
             className={`glass-card drop-zone ${dragActive ? 'active' : ''}`}
             onDragEnter={handleDrag}
@@ -115,13 +166,13 @@ export default function AudioVerify({ onVerify }) {
             onDrop={handleDrop}
           >
             <div className="drop-zone-content">
-              <Volume2 size={48} className="upload-icon" />
-              <h3>Drag & Drop Audio Here</h3>
-              <p>Supports MP3 / WAV up to 50MB</p>
+              <Volume2 size={36} className="upload-icon" aria-hidden="true" />
+              <h2>Drop an audio file here</h2>
+              <p>MP3, WAV, OGG, FLAC, or M4A · up to 50 MB</p>
 
               <div className="file-input-wrapper">
                 <label className="btn btn-primary" htmlFor="audio-upload">
-                  Select Audio File
+                  Select audio file
                 </label>
                 <input
                   type="file"
@@ -137,221 +188,181 @@ export default function AudioVerify({ onVerify }) {
               </div>
             </div>
           </div>
-
-          {loading && (
-            <div className="glass-card loading-card">
-              <div className="spinner"></div>
-              <h3>Analyzing Audio Stream</h3>
-              <div className="loading-steps">
-                <div className={`step-item ${loadingStep >= 0 ? 'active' : ''}`}>
-                  <ChevronRight size={14} /> Extracting sample rate and format headers...
-                </div>
-                <div className={`step-item ${loadingStep >= 1 ? 'active' : ''}`}>
-                  <ChevronRight size={14} /> Running pitch variation and spectral analysis...
-                </div>
-                <div className={`step-item ${loadingStep >= 2 ? 'active' : ''}`}>
-                  <ChevronRight size={14} /> Compiling voice clone probability report...
-                </div>
-              </div>
-            </div>
-          )}
-
-          {result && (
-            <div className={`glass-card result-summary-card ${result.is_clean ? 'clean' : 'tampered'}`}>
-              <div className="summary-header">
-                {result.risk_level === 'Analysis Unavailable' ? (
-                  <>
-                    <AlertTriangle className="status-icon" size={24} style={{ color: 'var(--amber, #f59e0b)' }} />
-                    <div>
-                      <h4>Analysis Unavailable</h4>
-                      <span className="sub">Audio decoding failed — metadata-only result</span>
-                    </div>
-                  </>
-                ) : result.is_clean ? (
-                  <>
-                    <CheckCircle className="status-icon success-color" size={24} />
-                    <div>
-                      <h4>{result.risk_level}</h4>
-                      <span className="sub">Natural prosody, no synthetic speech indicators</span>
-                    </div>
-                  </>
-                ) : (
-                  <>
-                    <ShieldAlert className="status-icon danger-color" size={24} />
-                    <div>
-                      <h4>{result.risk_level}</h4>
-                      <span className="sub">Speech pattern anomalies detected</span>
-                    </div>
-                  </>
-                )}
-              </div>
-
-              <div className="score-block">
-                <span className="score-label">{result.risk_level === 'Analysis Unavailable' ? 'Risk Score:' : 'Voice Clone Probability:'}</span>
-                <span className={`score-value ${result.is_clean ? 'success-color' : 'danger-color'}`}>
-                  {result.risk_level === 'Analysis Unavailable' ? result.risk_score : (result.voice_clone_probability || result.risk_score)}%
-                </span>
-              </div>
-
-              <div className="score-block">
-                <span className="score-label">Pitch Variation:</span>
-                <span className={`score-value ${result.pitch_variation < 15 ? 'danger-color' : 'success-color'}`}>
-                  {result.pitch_variation}%
-                </span>
-              </div>
-            </div>
-          )}
         </div>
 
-        <div className="visualizer-column animate-fade-in cascade-3">
-          {audioUrl ? (
-            <div className="glass-card viewer-card">
-              <div className="viewer-header">
-                <h3>Audio Player & Visualizer</h3>
-                <span className="scanned-filename">{result ? result.filename : 'audio file'}</span>
-              </div>
+        {/* Report Column: Progress/Error or Outcome -> Findings -> Evidence -> Export */}
+        {hasPanel && (
+          <div className="scanner-report-col">
+            <ScanStatus
+              loading={loading}
+              loadingLabel="Analyzing audio stream…"
+              error={scanError}
+              onRetry={lastFile ? () => handleFile(lastFile) : null}
+            />
 
-              <div className="audio-player-wrapper">
-                <div className="audio-visualizer">
-                  <div className="visualizer-bars">
-                    {Array.from({ length: 60 }).map((_, i) => {
-                      const barHeight = result
-                        ? Math.max(8, 60 + Math.sin(i * 0.4 + result.pitch_variation) * 40 + (Math.sin(i * 1.5) * 10))
-                        : 30 + Math.sin(i * 0.8) * 20;
-                      const barColor = result && !result.is_clean
-                        ? 'rgba(239, 68, 68, 0.6)'
-                        : 'rgba(79, 70, 229, 0.6)';
-                      return (
-                        <div
-                          key={i}
-                          className="visualizer-bar"
-                          style={{
-                            height: `${barHeight}%`,
-                            background: barColor,
-                            animationDelay: `${i * 0.02}s`,
-                          }}
-                        />
-                      );
-                    })}
-                  </div>
-                </div>
-
-                <audio ref={audioRef} src={audioUrl} onEnded={() => setIsPlaying(false)} style={{ display: 'none' }} />
-
-                <div className="audio-controls">
-                  <button onClick={togglePlay} className="btn-player-action">
-                    {isPlaying ? <Pause size={20} /> : <Play size={20} />}
-                  </button>
-                  <div className="audio-track-info">
-                    <span className="audio-filename">{result ? result.filename : 'Selected file'}</span>
-                    {result && (
-                      <span className="audio-meta">{result.sample_rate} Hz &middot; {result.pitch_status}</span>
-                    )}
-                  </div>
-                </div>
-              </div>
-
-              {result && (
-                <>
-                  {result.compression_warnings && result.compression_warnings.length > 0 && (
-                    <div className="anomalies-section">
-                      <h4>Compression Warnings</h4>
-                      <ul className="anomalies-list">
-                        {result.compression_warnings.map((w, idx) => (
-                          <li key={idx}><span className="bullet"></span> {w}</li>
-                        ))}
-                      </ul>
-                    </div>
-                  )}
-
-                  {result.anomalies && result.anomalies.length > 0 && (
-                    <div className="anomalies-section">
-                      <h4>Analysis Findings</h4>
-                      <ul className="anomalies-list">
-                        {result.anomalies.map((a, idx) => (
-                          <li key={idx}><span className="bullet"></span> {a}</li>
-                        ))}
-                      </ul>
-                    </div>
-                  )}
-
-                  <div className="metadata-section">
-                    <h4>Audio Properties</h4>
-                    <div className="metadata-grid">
-                      <div className="meta-row">
-                        <span className="meta-key">Sample Rate</span>
-                        <span className="meta-value">{result.sample_rate} Hz</span>
-                      </div>
-                      <div className="meta-row">
-                        <span className="meta-key">Pitch Variation</span>
-                        <span className="meta-value">{result.pitch_variation}%</span>
-                      </div>
-                      <div className="meta-row">
-                        <span className="meta-key">Pitch Status</span>
-                        <span className={`meta-value ${result.pitch_variation < 15 ? 'danger-color' : ''}`}>
-                          {result.pitch_status}
+            {result && !loading && outcome && (
+              <ResultSummary
+                outcome={outcome}
+                target={result.filename}
+                extraBadges={
+                  extraChips.length > 0 && (
+                    <>
+                      {extraChips.map((chip) => (
+                        <span key={chip} className="outcome-chip">
+                          {chip}
                         </span>
-                      </div>
-                      <div className="meta-row">
-                        <span className="meta-key">Voice Clone Probability</span>
-                        <span className="meta-value">{result.voice_clone_probability}%</span>
-                      </div>
-                      <div className="meta-row">
-                        <span className="meta-key">Sample Rate Anomaly</span>
-                        <span className={`meta-value ${result.sample_rate_anomaly ? 'danger-color' : 'success-color'}`}>
-                          {result.sample_rate_anomaly ? 'Yes' : 'No'}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
+                      ))}
+                    </>
+                  )
+                }
+              />
+            )}
 
-                  {/* Engine C — Voice Clone Analysis */}
-                  {(result.voice_clone_risk !== undefined || result.hnr_db !== undefined) && (
-                    <div className="anomalies-section" style={{ background: result.voice_clone_risk > 50 ? 'rgba(244,63,94,0.04)' : 'rgba(16,185,129,0.04)', borderColor: result.voice_clone_risk > 50 ? 'rgba(244,63,94,0.12)' : 'rgba(16,185,129,0.12)' }}>
-                      <h4 style={{ color: result.voice_clone_risk > 50 ? 'var(--rose)' : 'var(--emerald)' }}>Voice Clone Analysis (Engine C)</h4>
-                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px', fontSize: '0.8rem', marginBottom: '8px' }}>
-                        <div><span style={{ color: 'var(--text-muted)' }}>Clone Risk:</span> <strong style={{ color: result.voice_clone_risk > 50 ? 'var(--rose)' : 'var(--emerald)' }}>{result.voice_clone_risk ?? '—'}%</strong></div>
-                        <div><span style={{ color: 'var(--text-muted)' }}>HNR:</span> <strong>{result.hnr_db ?? '—'} dB</strong> <span style={{ fontSize: '0.7rem', color: 'var(--text-muted)' }}>(15–25 natural)</span></div>
-                        <div><span style={{ color: 'var(--text-muted)' }}>Cepstral Δ var:</span> <strong>{result.cepstral_delta_variance ?? '—'}</strong></div>
-                        <div><span style={{ color: 'var(--text-muted)' }}>HF Ratio 6–8k:</span> <strong>{result.subband_highfreq_ratio ?? '—'}</strong></div>
-                        <div><span style={{ color: 'var(--text-muted)' }}>Jitter:</span> <strong>{result.jitter_pct ?? '—'}%</strong> <span style={{ fontSize: '0.7rem', color: 'var(--text-muted)' }}>(0.3–1.5% natural)</span></div>
-                        <div><span style={{ color: 'var(--text-muted)' }}>Status:</span> <strong style={{ color: result.voice_clone_risk > 50 ? 'var(--rose)' : 'var(--emerald)' }}>{result.voice_clone_risk > 50 ? 'Vocoder Suspect' : 'Natural'}</strong></div>
-                      </div>
-                      {result.vocoder_signals && result.vocoder_signals.length > 0 && (
-                        <ul className="anomalies-list">
-                          {result.vocoder_signals.map((s, i) => <li key={i}><span className="bullet"></span> {s}</li>)}
-                        </ul>
+            {/* 3. Visual Evidence */}
+            {result && !loading && (
+              <section className="glass-card evidence-card viewer-card" aria-labelledby="audio-evidence-heading">
+                <h3 id="audio-evidence-heading" className="section-card-title">
+                  Evidence &amp; playback
+                </h3>
+
+                <div className="audio-player-wrapper">
+                  <div className="audio-visualizer">
+                    <div className="visualizer-bars" aria-hidden="true">
+                      {(result?.frequency_spectrum || Array.from({ length: 48 }).map((_, i) => 25 + Math.sin(i * 0.4) * 20)).map(
+                        (val, i) => {
+                          const barHeight = typeof val === 'number' ? Math.max(8, Math.min(100, val)) : 20;
+                          let barColor = 'rgba(56, 189, 248, 0.7)';
+                          if (result && !isUnavailable && !result.is_clean) {
+                            barColor = i >= 36 ? 'rgba(239, 68, 68, 0.9)' : 'rgba(239, 68, 68, 0.65)';
+                          } else if (result && !isUnavailable && result.is_clean) {
+                            barColor = i >= 36 ? 'rgba(16, 185, 129, 0.85)' : 'rgba(56, 189, 248, 0.75)';
+                          }
+                          return (
+                            <div
+                              key={i}
+                              className="visualizer-bar"
+                              style={{ height: `${barHeight}%`, background: barColor }}
+                            />
+                          );
+                        }
                       )}
                     </div>
-                  )}
-
-                  <div className="export-actions-group">
-                    <button onClick={exportJSON} className="btn btn-secondary btn-sm" style={{ flex: 1 }}>
-                      Export JSON Report
-                    </button>
-                    <button onClick={() => setShowCert(true)} className="btn btn-primary btn-sm" style={{ flex: 1 }}>
-                      Export PDF Certificate
-                    </button>
+                    {result && !isUnavailable && (
+                      <div className="spectrum-legend">
+                        <span>50 Hz</span>
+                        <span>1–3 kHz (Formants)</span>
+                        <span>6–8 kHz (Upper band)</span>
+                      </div>
+                    )}
                   </div>
-                </>
-              )}
-            </div>
-          ) : (
-            <div className="glass-card viewer-placeholder">
-              <Volume2 size={64} className="placeholder-icon" />
-              <h3>Audio Analysis Idle</h3>
-              <p>Drop an audio file or select one to begin spectral analysis and voice clone detection.</p>
-            </div>
-          )}
-        </div>
+
+                  {audioUrl && (
+                    <>
+                      <audio
+                        ref={audioRef}
+                        src={audioUrl}
+                        controls
+                        onPlay={() => setIsPlaying(true)}
+                        onPause={() => setIsPlaying(false)}
+                        onEnded={() => setIsPlaying(false)}
+                        className="native-audio-control"
+                      />
+
+                      <div className="audio-controls">
+                        <button
+                          type="button"
+                          onClick={togglePlay}
+                          className="btn btn-secondary btn-sm"
+                          aria-label={isPlaying ? 'Pause audio' : 'Play audio'}
+                        >
+                          {isPlaying ? <Pause size={16} aria-hidden="true" /> : <Play size={16} aria-hidden="true" />}
+                          <span>{isPlaying ? 'Pause' : 'Play'}</span>
+                        </button>
+                        <div className="audio-track-info">
+                          <span className="audio-filename">{result ? result.filename : lastFile?.name || 'Selected file'}</span>
+                          {result && (
+                            <span className="audio-meta">
+                              {result.sample_rate} Hz &middot; {result.pitch_status || 'Unknown'}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </>
+                  )}
+                </div>
+
+                {result && !loading && (
+                  <details className="tech-details-disclosure">
+                    <summary>Technical details</summary>
+                    <div className="tech-details-body">
+                      <div className="metadata-grid">
+                        <div className="meta-row">
+                          <span className="meta-key">Sample rate</span>
+                          <span className="meta-value">{result.sample_rate ?? '—'} Hz</span>
+                        </div>
+                        <div className="meta-row">
+                          <span className="meta-key">Pitch variation</span>
+                          <span className="meta-value">
+                            {isUnavailable ? 'Unavailable' : `${result.pitch_variation}% (${result.pitch_status})`}
+                          </span>
+                        </div>
+                        <div className="meta-row">
+                          <span className="meta-key">Sample rate anomaly</span>
+                          <span className="meta-value">{result.sample_rate_anomaly ? 'Yes' : 'No'}</span>
+                        </div>
+                        {!isUnavailable && (
+                          <>
+                            <div className="meta-row">
+                              <span className="meta-key">HNR</span>
+                              <span className="meta-value">{result.hnr_db ?? '—'} dB</span>
+                            </div>
+                            <div className="meta-row">
+                              <span className="meta-key">Glottal jitter</span>
+                              <span className="meta-value">{result.jitter_pct ?? '—'}%</span>
+                            </div>
+                            <div className="meta-row">
+                              <span className="meta-key">Glottal shimmer</span>
+                              <span className="meta-value">{result.shimmer_pct ?? '—'}%</span>
+                            </div>
+                            <div className="meta-row">
+                              <span className="meta-key">Spectral flux</span>
+                              <span className="meta-value">{result.spectral_flux ?? '—'}</span>
+                            </div>
+                            <div className="meta-row">
+                              <span className="meta-key">HF 6–8 kHz ratio</span>
+                              <span className="meta-value">{result.subband_highfreq_ratio ?? '—'}</span>
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  </details>
+                )}
+              </section>
+            )}
+
+            {/* 4. Export */}
+            {result && !loading && (
+              <section className="glass-card export-card" aria-labelledby="audio-export-heading">
+                <h3 id="audio-export-heading" className="section-card-title">
+                  Export
+                </h3>
+                <div className="export-row">
+                  <button type="button" onClick={exportJSON} className="btn btn-secondary btn-sm">
+                    Export JSON report
+                  </button>
+                  <button type="button" onClick={() => setShowCert(true)} className="btn btn-primary btn-sm">
+                    Export PDF summary
+                  </button>
+                </div>
+              </section>
+            )}
+          </div>
+        )}
       </div>
 
       {showCert && result && (
-        <CertificateModal
-          result={result}
-          scanType="audio"
-          onClose={() => setShowCert(false)}
-        />
+        <CertificateModal result={result} scanType="audio" onClose={() => setShowCert(false)} />
       )}
     </div>
   );

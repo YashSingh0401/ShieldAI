@@ -1,0 +1,366 @@
+.scanner-page {
+  width: 100%;
+  max-width: 1280px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.scanner-grid {
+  display: grid;
+  grid-template-columns: 360px minmax(0, 1fr);
+  gap: 24px;
+  align-items: start;
+}
+
+.scanner-grid.single-column {
+  grid-template-columns: minmax(0, 760px);
+}
+
+@media (max-width: 1024px) {
+  .scanner-grid,
+  .scanner-grid.single-column {
+    grid-template-columns: 1fr;
+    gap: 20px;
+  }
+}
+
+.scanner-input-col,
+.scanner-report-col {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+.scanner-report-sections {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+/* Guest Auth Notice Banner */
+.guest-upload-notice {
+  padding: 14px 16px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--warning);
+  background: var(--warning-light);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  text-align: left;
+  font-size: 0.85rem;
+  color: var(--text-primary);
+}
+
+.guest-upload-notice p {
+  margin: 0;
+  line-height: 1.45;
+}
+
+/* Status / Loading / Error */
+.scanner-status-card,
+.scanner-error-card {
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  text-align: left;
+}
+
+.scanner-status-top {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.scanner-status-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.scanner-status-copy strong {
+  font-size: 0.95rem;
+  color: var(--text-primary);
+}
+
+.scanner-status-copy span {
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+}
+
+.scanner-progress-track {
+  width: 100%;
+  height: 6px;
+  background: var(--bg-muted);
+  border-radius: var(--radius-full);
+  overflow: hidden;
+  position: relative;
+}
+
+.scanner-progress-fill {
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.25s ease;
+}
+
+.scanner-progress-indeterminate {
+  height: 100%;
+  width: 35%;
+  background: var(--accent);
+  border-radius: var(--radius-full);
+  animation: indeterminateBar 1.2s ease-in-out infinite;
+}
+
+@keyframes indeterminateBar {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(300%); }
+}
+
+.scanner-error-card {
+  border-color: var(--danger);
+  background: var(--danger-light);
+  align-items: flex-start;
+}
+
+.scanner-error-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.scanner-error-icon {
+  color: var(--danger);
+  flex-shrink: 0;
+}
+
+.scanner-error-header h2 {
+  font-size: 1rem;
+  font-weight: 700;
+  color: var(--danger);
+  margin: 0;
+}
+
+.scanner-error-note {
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+  margin: 2px 0 0;
+}
+
+.scanner-error-detail {
+  font-size: 0.875rem;
+  color: var(--text-primary);
+  margin: 0;
+  line-height: 1.5;
+}
+
+/* Section 1: Outcome */
+.outcome-card {
+  padding: 20px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  text-align: left;
+}
+
+.outcome-card.tone-safe {
+  border-color: var(--success);
+}
+.outcome-card.tone-safe .outcome-icon,
+.outcome-card.tone-safe .outcome-title {
+  color: var(--success);
+}
+
+.outcome-card.tone-warning {
+  border-color: var(--warning);
+}
+.outcome-card.tone-warning .outcome-icon,
+.outcome-card.tone-warning .outcome-title {
+  color: var(--warning);
+}
+
+.outcome-card.tone-danger {
+  border-color: var(--danger);
+}
+.outcome-card.tone-danger .outcome-icon,
+.outcome-card.tone-danger .outcome-title {
+  color: var(--danger);
+}
+
+.outcome-card.tone-unavailable .outcome-icon,
+.outcome-card.tone-unavailable .outcome-title {
+  color: var(--text-secondary);
+}
+
+.sample-banner {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  align-self: flex-start;
+  padding: 5px 12px;
+  border-radius: var(--radius-full);
+  background: var(--accent-light);
+  border: 1px solid var(--accent);
+  color: var(--accent);
+  font-size: 0.78rem;
+  font-weight: 700;
+}
+
+.outcome-layout {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 20px;
+  flex-wrap: wrap;
+}
+
+.outcome-main {
+  flex: 1;
+  min-width: 220px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.outcome-header {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.outcome-icon {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.outcome-title {
+  font-size: 1.15rem;
+  font-weight: 800;
+  margin: 0;
+}
+
+.outcome-target {
+  font-family: var(--font-mono);
+  font-size: 0.825rem;
+  color: var(--text-primary);
+  margin: 4px 0 0;
+  overflow-wrap: anywhere;
+}
+
+.outcome-subtitle {
+  font-size: 0.875rem;
+  color: var(--text-secondary);
+  margin: 0;
+}
+
+.outcome-extra-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.outcome-chip {
+  font-size: 0.78rem;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-widget-subtle);
+  border: 1px solid var(--border);
+  color: var(--text-primary);
+}
+
+.heuristic-disclaimer {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+  margin: 0;
+}
+
+.outcome-meter-col {
+  flex-shrink: 0;
+}
+
+/* Section 2: What the scan found */
+.findings-card,
+.evidence-card,
+.export-card {
+  padding: 20px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  text-align: left;
+}
+
+.section-card-title {
+  font-size: 0.95rem;
+  font-weight: 700;
+  color: var(--text-primary);
+  margin: 0;
+}
+
+.findings-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 0.875rem;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
+.findings-empty {
+  margin: 0;
+  font-size: 0.875rem;
+  color: var(--text-secondary);
+}
+
+/* Technical Details Disclosure */
+.tech-details-disclosure {
+  background: var(--bg-widget-subtle);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 12px 16px;
+}
+
+.tech-details-disclosure summary {
+  font-size: 0.875rem;
+  font-weight: 700;
+  color: var(--text-primary);
+  cursor: pointer;
+  min-height: 28px;
+  display: flex;
+  align-items: center;
+}
+
+.tech-details-body {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+/* Section 4: Export */
+.export-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.export-row .btn {
+  min-height: 44px;
+  flex: 1;
+  min-width: 160px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .scanner-progress-indeterminate {
+    animation: none;
+  }
+}

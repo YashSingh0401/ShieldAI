@@ -1,35 +1,60 @@
-import React, { useState, useEffect } from 'react';
-import { User, Shield, ShieldAlert, ShieldCheck, Activity, Award, Clock, RefreshCw } from 'lucide-react';
+import { useState, useEffect, useCallback } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { User, ShieldAlert, ShieldCheck, Activity, Award, Clock, RefreshCw, LogIn } from 'lucide-react';
 import { api } from '../api/client.js';
-import RiskScoreMeter from '../components/RiskScoreMeter';
-import toast from 'react-hot-toast';
+import { isGuestUser } from '../utils/authSession';
 import './Profile.css';
 
 export default function Profile({ user }) {
+  const navigate = useNavigate();
+  const guest = isGuestUser(user);
   const [profileData, setProfileData] = useState(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!guest);
 
-  const fetchProfile = async () => {
+  const fetchProfile = useCallback(async () => {
+    if (guest) {
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     try {
       const data = await api.get('/user/profile');
       setProfileData(data);
     } catch (err) {
-      // 401 = session expired — don't spam toast, fallback to local stats
       if (err.status === 401) {
         console.warn("Profile telemetry requires fresh login", err);
       } else {
         console.error("Failed to load profile telemetry", err);
       }
-      // keep fallback data (quota unlimited, 0 scans) — don't show red toast
     } finally {
       setLoading(false);
     }
-  };
+  }, [guest]);
 
   useEffect(() => {
     fetchProfile();
-  }, []);
+  }, [fetchProfile]);
+
+  if (guest) {
+    return (
+      <div className="profile-container">
+        <div className="glass-card" style={{ padding: '40px 24px', textAlign: 'center' }}>
+          <h1 className="page-title">Profile</h1>
+          <p style={{ color: 'var(--text-secondary)', margin: '12px auto 20px', maxWidth: '460px' }}>
+            You are currently in guest mode. Sign in with Google to save scan history and view account stats.
+          </p>
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => navigate('/login', { state: { from: '/profile' } })}
+          >
+            <LogIn size={16} aria-hidden="true" />
+            <span>Sign in</span>
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   if (loading) {
     return (
@@ -110,7 +135,7 @@ export default function Profile({ user }) {
             <div className="glass-card stat-tile">
               <div className="stat-tile-header">
                 <ShieldAlert size={18} className="stat-icon-rose" />
-                <span className="stat-label">Threats Intercepted</span>
+                <span className="stat-label">Scans flagged</span>
               </div>
               <span className="stat-value text-rose">{stats.threats_flagged}</span>
               <span className="stat-desc">Deceptive / tampered files</span>

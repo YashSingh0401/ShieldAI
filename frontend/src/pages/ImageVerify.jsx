@@ -1,46 +1,69 @@
-import React, { useState } from 'react';
-import { Upload, FileImage, ShieldAlert, CheckCircle, Info, Sliders, ChevronRight, Globe, Download, Columns, Layers, Check } from 'lucide-react';
+import { useState, useRef } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { Upload, Sliders, Globe, Columns, Layers, LogIn, Info } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { api } from '../api/client.js';
+import { isGuestUser } from '../utils/authSession';
+import { SAMPLE_IMAGE_REPORT } from '../assets/sampleImageReport.js';
 import CertificateModal from '../components/CertificateModal';
-import RiskScoreMeter from '../components/RiskScoreMeter';
+import ScanStatus from '../components/scanner/ScanStatus';
+import ResultSummary from '../components/scanner/ResultSummary';
+import { resolveScanOutcome } from '../utils/scanOutcome';
+import '../components/scanner/ScannerLayout.css';
 import './ImageVerify.css';
 
-export default function ImageVerify({ onVerify }) {
+export default function ImageVerify({ user, onVerify }) {
+  const navigate = useNavigate();
+  const guest = isGuestUser(user);
+
   const [activeTab, setActiveTab] = useState('upload');
   const [imageUrlInput, setImageUrlInput] = useState('');
   const [dragActive, setDragActive] = useState(false);
+
   const [loading, setLoading] = useState(false);
-  const [loadingStep, setLoadingStep] = useState(0);
+  const [wsProgress, setWsProgress] = useState(null);
+  const [scanError, setScanError] = useState(null);
+  const [lastAction, setLastAction] = useState(null);
   const [result, setResult] = useState(null);
+
   const [opacity, setOpacity] = useState(50);
   const [compareMode, setCompareMode] = useState('overlay'); // 'overlay' | 'split'
   const [splitSlider, setSplitSlider] = useState(50);
   const [batchQueue, setBatchQueue] = useState([]);
   const [showCert, setShowCert] = useState(false);
 
+  const fileInputRef = useRef(null);
+
+  const displayData = result || SAMPLE_IMAGE_REPORT;
+  const isSample = Boolean(!result && !loading && !scanError);
+  const outcome = !loading && !scanError ? resolveScanOutcome('image', displayData) : null;
+
   const exportJSON = () => {
     if (!result) return;
-    const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(result, null, 2));
+    const dataStr = 'data:text/json;charset=utf-8,' + encodeURIComponent(JSON.stringify(result, null, 2));
     const downloadAnchor = document.createElement('a');
-    downloadAnchor.setAttribute("href", dataStr);
-    downloadAnchor.setAttribute("download", `shieldAI_image_report_${result.filename.replace(/\.[^/.]+$/, "")}.json`);
+    downloadAnchor.setAttribute('href', dataStr);
+    downloadAnchor.setAttribute(
+      'download',
+      `shieldAI_image_report_${(result.filename || 'image').replace(/\.[^/.]+$/, '')}.json`
+    );
     document.body.appendChild(downloadAnchor);
     downloadAnchor.click();
     downloadAnchor.remove();
-    toast.success("JSON report exported successfully!");
+    toast.success('JSON report exported.');
   };
 
   const exportPDF = async () => {
-    if (result && result.scan_id) {
-      const toastId = toast.loading("Generating official forensic PDF certificate...");
+    if (!result) return;
+    if (result.scan_id) {
+      const toastId = toast.loading('Generating forensic PDF certificate…');
       try {
         const token = localStorage.getItem('shield_session_token');
         const API_BASE = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000';
         const res = await fetch(`${API_BASE}/verify/report/${result.scan_id}`, {
-          headers: token ? { 'Authorization': `Bearer ${token}` } : {}
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
         });
-        if (!res.ok) throw new Error("Failed to generate PDF");
+        if (!res.ok) throw new Error('Failed to generate PDF');
         const blob = await res.blob();
         const url = window.URL.createObjectURL(blob);
         const a = document.createElement('a');
@@ -50,9 +73,9 @@ export default function ImageVerify({ onVerify }) {
         a.click();
         a.remove();
         window.URL.revokeObjectURL(url);
-        toast.success("Forensic PDF report downloaded!", { id: toastId });
+        toast.success('Forensic PDF report downloaded.', { id: toastId });
         return;
-      } catch (e) {
+      } catch {
         toast.dismiss(toastId);
       }
     }
@@ -60,40 +83,43 @@ export default function ImageVerify({ onVerify }) {
   };
 
   const verifyImageUrl = async (url) => {
-    if (!url || !url.trim()) return;
+    const trimmed = String(url || '').trim();
+    if (!trimmed) {
+      setScanError('Enter a direct image URL to check.');
+      return;
+    }
 
+    setLastAction(() => () => verifyImageUrl(trimmed));
     setLoading(true);
-    setLoadingStep(0);
+    setWsProgress(null);
+    setScanError(null);
     setResult(null);
 
-    const steps = [
-      setTimeout(() => setLoadingStep(1), 400),
-      setTimeout(() => setLoadingStep(2), 900)
-    ];
-
     try {
-      const data = await api.post('/verify/image-url', { url: url.trim() });
-      steps.forEach(clearTimeout);
-      setLoadingStep(2);
+      const data = await api.post('/verify/image-url', { url: trimmed });
       setResult(data);
-      setLoading(false);
-      toast.success(
-        data.is_clean ? "Remote image verified: Clean source" : `Tampering detected (${data.risk_score}% risk)`,
-        { icon: data.is_clean ? '🛡️' : '⚠️' }
-      );
+      const out = resolveScanOutcome('image', data);
+      if (out.key === 'clean') toast.success(out.title);
+      else if (out.key === 'high') toast.error(out.title);
+      else toast(out.title);
 
       if (onVerify) {
         onVerify({
-          target: data.filename || url,
+          target: data.filename || trimmed,
           result: data.risk_level,
           risk: data.risk_score,
-          status: data.is_clean ? 'success' : 'danger'
+          status: data.is_clean ? 'success' : 'danger',
         });
       }
     } catch (err) {
-      steps.forEach(clearTimeout);
-      console.error("Image URL verification failed:", err);
-      toast.error(err.message || "Failed to analyze image from URL.");
+      console.error('Image URL verification failed:', err);
+      const msg =
+        err.isAuthError || err.status === 401
+          ? 'Sign in with Google to analyze remote images.'
+          : err.message || 'Could not analyze image from URL.';
+      setScanError(msg);
+      toast.error(msg);
+    } finally {
       setLoading(false);
     }
   };
@@ -101,11 +127,12 @@ export default function ImageVerify({ onVerify }) {
   const verifyImage = async (file) => {
     if (!file) return;
 
+    setLastAction(() => () => verifyImage(file));
     setLoading(true);
-    setLoadingStep(0);
+    setWsProgress(null);
+    setScanError(null);
     setResult(null);
 
-    // Optional real-time WebSocket progress tracking (non-blocking)
     let ws = null;
     try {
       const wsUrl = (import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000').replace(/^http/, 'ws');
@@ -115,49 +142,47 @@ export default function ImageVerify({ onVerify }) {
       };
       ws.onmessage = (event) => {
         try {
-          const data = JSON.parse(event.data);
-          if (data.progress !== undefined) {
-            setLoadingStep(data.progress);
+          const telemetry = JSON.parse(event.data);
+          if (telemetry && typeof telemetry.progress === 'number') {
+            setWsProgress(telemetry);
           }
         } catch {
-          // ignore
+          // ignore malformed progress events
         }
       };
     } catch {
-      // Graceful fallback to timer steps
+      // Fallback to indeterminate progress status
     }
-
-    const steps = [
-      setTimeout(() => setLoadingStep(1), 300),
-      setTimeout(() => setLoadingStep(2), 650)
-    ];
 
     try {
       const data = await api.upload('/verify/image', file);
       if (ws) ws.close();
-      steps.forEach(clearTimeout);
-      setLoadingStep(2);
       setResult(data);
-      setLoading(false);
-      toast.success(
-        data.is_clean ? "Image verified: Clean source" : `Tampering detected (${data.risk_score}% risk)`,
-        { icon: data.is_clean ? '🛡️' : '⚠️' }
-      );
+      const out = resolveScanOutcome('image', data);
+      if (out.key === 'clean') toast.success(out.title);
+      else if (out.key === 'high') toast.error(out.title);
+      else toast(out.title);
 
       if (onVerify) {
         onVerify({
           target: data.filename,
           result: data.risk_level,
           risk: data.risk_score,
-          status: data.is_clean ? 'success' : 'danger'
+          status: data.is_clean ? 'success' : 'danger',
         });
       }
     } catch (err) {
       if (ws) ws.close();
-      steps.forEach(clearTimeout);
-      console.error("Image verification failed:", err);
-      toast.error(err.message || "Network error: Could not connect to the security backend.");
+      console.error('Image verification failed:', err);
+      const msg =
+        err.isAuthError || err.status === 401
+          ? 'Sign in with Google to upload and scan image files.'
+          : err.message || 'Could not connect to the scan service.';
+      setScanError(msg);
+      toast.error(msg);
+    } finally {
       setLoading(false);
+      setWsProgress(null);
     }
   };
 
@@ -169,28 +194,30 @@ export default function ImageVerify({ onVerify }) {
       return;
     }
 
-    // Initialize Batch Queue
     const initialQueue = Array.from(fileList).map((f, i) => ({
       id: `${f.name}-${i}-${Date.now()}`,
       file: f,
       name: f.name,
-      status: i === 0 ? 'scanning' : 'queued', // queued | scanning | clean | danger | error
-      result: null
+      status: i === 0 ? 'scanning' : 'queued',
+      result: null,
     }));
     setBatchQueue(initialQueue);
-    toast(`Queued ${fileList.length} files for batch scan`, { icon: '📁' });
+    toast(`Queued ${fileList.length} files for batch check`);
 
     for (let i = 0; i < initialQueue.length; i++) {
       const item = initialQueue[i];
-      setBatchQueue(prev => prev.map((q, idx) => idx === i ? { ...q, status: 'scanning' } : q));
+      setBatchQueue((prev) => prev.map((q, idx) => (idx === i ? { ...q, status: 'scanning' } : q)));
 
       try {
         const data = await api.upload('/verify/image', item.file);
-        const itemStatus = data.is_clean ? 'clean' : 'danger';
-        setBatchQueue(prev => prev.map((q, idx) => idx === i ? { ...q, status: itemStatus, result: data } : q));
+        const out = resolveScanOutcome('image', data);
+        setBatchQueue((prev) =>
+          prev.map((q, idx) => (idx === i ? { ...q, status: out.key, result: data } : q))
+        );
 
         if (i === 0) {
           setResult(data);
+          setScanError(null);
         }
 
         if (onVerify) {
@@ -198,22 +225,22 @@ export default function ImageVerify({ onVerify }) {
             target: data.filename,
             result: data.risk_level,
             risk: data.risk_score,
-            status: itemStatus
+            status: data.is_clean ? 'success' : 'danger',
           });
         }
       } catch {
-        setBatchQueue(prev => prev.map((q, idx) => idx === i ? { ...q, status: 'error' } : q));
+        setBatchQueue((prev) => prev.map((q, idx) => (idx === i ? { ...q, status: 'error' } : q)));
       }
     }
-    toast.success("Batch audit completed!");
+    toast.success('Batch check finished.');
   };
 
   const handleDrag = (e) => {
     e.preventDefault();
     e.stopPropagation();
-    if (e.type === "dragenter" || e.type === "dragover") {
+    if (e.type === 'dragenter' || e.type === 'dragover') {
       setDragActive(true);
-    } else if (e.type === "dragleave") {
+    } else if (e.type === 'dragleave') {
       setDragActive(false);
     }
   };
@@ -227,37 +254,68 @@ export default function ImageVerify({ onVerify }) {
     }
   };
 
+  const activeSliderVal = compareMode === 'overlay' ? opacity : splitSlider;
+
+  const extraChips = [];
+  if (typeof displayData.ai_probability === 'number') {
+    extraChips.push(`Synthetic texture indicator: ${displayData.ai_probability}/100`);
+  }
+  if (displayData.c2pa?.verdict && displayData.c2pa.verdict !== 'UNSIGNED_MEDIA') {
+    extraChips.push(`Content credentials: ${displayData.c2pa.verdict}`);
+  }
+  if (displayData.prnu?.sensor_verdict) {
+    extraChips.push(`Sensor noise: ${displayData.prnu.sensor_verdict}`);
+  }
+
   return (
-    <div className="image-verify-container">
-      <header className="page-header animate-fade-in">
-        <h1 className="page-title">Image Authentication</h1>
-        <p className="page-subtitle">Analyze compression error levels (ELA) and extract original metadata headers.</p>
+    <div className="scanner-page image-verify-container">
+      <header className="page-header">
+        <h1 className="page-title">Check image</h1>
+        <p className="page-subtitle">
+          Compare JPEG compression error levels (ELA), metadata headers, and sensor patterns. Accepts JPEG, PNG, and WebP up to 50 MB.
+        </p>
       </header>
 
-      <div className="verify-layout">
-        
-        {/* Upload Column */}
-        <div className="upload-column animate-fade-in cascade-2">
-          {/* Tab Switcher */}
-          <div className="tab-switch-group" style={{ display: 'flex', gap: '8px', marginBottom: '16px' }}>
+      <div className="scanner-grid">
+        {/* Input Column */}
+        <div className="scanner-input-col">
+          {guest && (
+            <div className="guest-upload-notice" role="note">
+              <p>
+                <strong>Guest mode:</strong> You can try the local sample comparison on this page. Signing in with Google is required to upload or fetch your own images.
+              </p>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => navigate('/login', { state: { from: '/verify-image' } })}
+              >
+                <LogIn size={14} aria-hidden="true" />
+                <span>Sign in</span>
+              </button>
+            </div>
+          )}
+
+          <div className="tab-switch-group">
             <button
               type="button"
               className={`btn btn-sm ${activeTab === 'upload' ? 'btn-primary' : 'btn-secondary'}`}
               onClick={() => setActiveTab('upload')}
             >
-              <Upload size={14} /> Upload File
+              <Upload size={14} aria-hidden="true" />
+              <span>Upload file</span>
             </button>
             <button
               type="button"
               className={`btn btn-sm ${activeTab === 'url' ? 'btn-primary' : 'btn-secondary'}`}
               onClick={() => setActiveTab('url')}
             >
-              <Globe size={14} /> Scan from URL
+              <Globe size={14} aria-hidden="true" />
+              <span>Check from URL</span>
             </button>
           </div>
 
           {activeTab === 'upload' ? (
-            <div 
+            <div
               className={`glass-card drop-zone ${dragActive ? 'active' : ''}`}
               onDragEnter={handleDrag}
               onDragOver={handleDrag}
@@ -265,17 +323,18 @@ export default function ImageVerify({ onVerify }) {
               onDrop={handleDrop}
             >
               <div className="drop-zone-content">
-                <Upload size={48} className="upload-icon" />
-                <h3>Drag & Drop Image Here</h3>
-                <p>Supports JPEG / PNG / WebP up to 50MB</p>
-                
+                <Upload size={36} className="upload-icon" aria-hidden="true" />
+                <h2>Drop an image here</h2>
+                <p>JPEG, PNG, or WebP · up to 50 MB · batch upload supported</p>
+
                 <div className="file-input-wrapper">
                   <label className="btn btn-primary" htmlFor="file-upload">
-                    Select Local File
+                    Select image
                   </label>
-                  <input 
-                    type="file" 
-                    id="file-upload" 
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    id="file-upload"
                     accept="image/*"
                     multiple
                     onChange={(e) => {
@@ -283,502 +342,366 @@ export default function ImageVerify({ onVerify }) {
                         processBatchFiles(e.target.files);
                       }
                     }}
-                    style={{ display: 'none' }} 
+                    style={{ display: 'none' }}
                   />
                 </div>
               </div>
             </div>
           ) : (
-            <div className="glass-card" style={{ padding: '24px', textAlign: 'left' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '10px' }}>
-                <Globe size={20} style={{ color: 'var(--accent)' }} />
-                <h3 style={{ fontSize: '1rem', margin: 0, fontWeight: 700 }}>Scan Image from Public URL</h3>
+            <div className="glass-card url-upload-card">
+              <div className="url-card-heading">
+                <Globe size={18} className="url-card-icon" aria-hidden="true" />
+                <h2>Check image from URL</h2>
               </div>
-              <p style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginBottom: '16px', lineHeight: 1.5 }}>
-                Paste any direct image URL (JPEG, PNG, WebP) to fetch and audit forensic tampering without downloading to disk.
+              <p className="url-card-desc">
+                Paste a direct public image URL (JPEG, PNG, WebP) to inspect it without downloading manually.
               </p>
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
-                  verifyImageUrl(imageUrlInput);
+                  if (!loading) verifyImageUrl(imageUrlInput);
                 }}
-                style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}
+                className="image-url-form"
+                noValidate
               >
+                <label htmlFor="image-url-input" className="sr-only">
+                  Image URL
+                </label>
                 <input
+                  id="image-url-input"
                   type="url"
                   className="form-input"
                   placeholder="https://example.com/photo.jpg"
                   value={imageUrlInput}
                   onChange={(e) => setImageUrlInput(e.target.value)}
-                  required
                 />
                 <button
                   type="submit"
                   className="btn btn-primary"
-                  disabled={loading || !imageUrlInput.trim()}
+                  disabled={loading}
+                  style={{ minHeight: '44px' }}
                 >
-                  {loading ? 'Auditing Asset...' : 'Audit Remote Image'}
+                  {loading ? 'Checking…' : 'Check remote image'}
                 </button>
               </form>
             </div>
           )}
 
-
-          {/* Batch File Queue Card */}
           {batchQueue.length > 0 && (
-            <div className="glass-card" style={{ padding: '16px 20px', marginTop: '16px', textAlign: 'left' }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '12px' }}>
-                <span style={{ fontSize: '0.85rem', fontWeight: 700, color: 'var(--text-primary)' }}>
-                  📁 Batch Audit Queue ({batchQueue.filter(q => q.status === 'clean' || q.status === 'danger').length}/{batchQueue.length})
+            <div className="glass-card batch-queue-card">
+              <div className="batch-queue-header">
+                <span>
+                  Batch queue ({batchQueue.filter((q) => q.result).length}/{batchQueue.length})
                 </span>
-                <button 
-                  type="button" 
-                  className="btn btn-text btn-sm" 
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
                   onClick={() => setBatchQueue([])}
-                  style={{ fontSize: '0.75rem', padding: '2px 6px', color: 'var(--text-muted)' }}
                 >
-                  Clear Queue
+                  Clear
                 </button>
               </div>
 
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+              <div className="batch-queue-list">
                 {batchQueue.map((item, idx) => (
-                  <div 
+                  <button
                     key={item.id || idx}
+                    type="button"
+                    className="batch-queue-item"
+                    disabled={!item.result}
                     onClick={() => item.result && setResult(item.result)}
-                    style={{ 
-                      display: 'flex', 
-                      alignItems: 'center', 
-                      justifyContent: 'space-between',
-                      padding: '8px 12px',
-                      borderRadius: '8px',
-                      background: item.result ? 'var(--bg-widget-subtle)' : 'var(--bg-input)',
-                      border: '1px solid var(--border)',
-                      cursor: item.result ? 'pointer' : 'default',
-                      fontSize: '0.8rem'
-                    }}
                   >
-                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '200px' }}>
-                      {item.name}
+                    <span className="batch-item-name">{item.name}</span>
+                    <span className={`batch-item-status status-${item.status}`}>
+                      {item.status === 'queued' && 'Queued'}
+                      {item.status === 'scanning' && 'Checking…'}
+                      {item.status === 'clean' && `Low risk (${item.result?.risk_score}/100)`}
+                      {item.status === 'warning' && `Potential (${item.result?.risk_score}/100)`}
+                      {item.status === 'high' && `Flagged (${item.result?.risk_score}/100)`}
+                      {item.status === 'error' && 'Failed'}
                     </span>
-
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontWeight: 600 }}>
-                      {item.status === 'queued' && <span style={{ color: 'var(--text-muted)' }}>⏳ Queued</span>}
-                      {item.status === 'scanning' && <span style={{ color: 'var(--accent)' }}>🔄 Scanning...</span>}
-                      {item.status === 'clean' && <span style={{ color: 'var(--emerald)' }}>✅ Clean ({item.result?.risk_score}%)</span>}
-                      {item.status === 'danger' && <span style={{ color: 'var(--rose)' }}>⚠️ Risk ({item.result?.risk_score}%)</span>}
-                      {item.status === 'error' && <span style={{ color: 'var(--rose)' }}>❌ Error</span>}
-                    </span>
-                  </div>
+                  </button>
                 ))}
               </div>
             </div>
           )}
-
-          {/* Verification Progress Loading */}
-          {loading && (
-            <div className="glass-card loading-card">
-              <div className="spinner"></div>
-              <h3>Analyzing Security Integrity</h3>
-              <div className="loading-steps">
-                <div className={`step-item ${loadingStep >= 0 ? 'active' : ''}`}>
-                  <ChevronRight size={14} /> Extracting EXIF and Header Tables...
-                </div>
-                <div className={`step-item ${loadingStep >= 1 ? 'active' : ''}`}>
-                  <ChevronRight size={14} /> Running Error Level Analysis (ELA)...
-                </div>
-                <div className={`step-item ${loadingStep >= 2 ? 'active' : ''}`}>
-                  <ChevronRight size={14} /> Correlating risk values...
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* Results Summary Info Panel */}
-          {result && (
-            <div className={`glass-card result-summary-card ${result.is_clean ? 'clean' : 'tampered'}`}>
-              <div className="summary-header">
-                {result.is_clean ? (
-                  <>
-                    <CheckCircle className="status-icon success-color" size={24} />
-                    <div>
-                      <h4>Asset Verified Authentic</h4>
-                      <span className="sub">Consistent pixel compression profile</span>
-                    </div>
-                  </>
-                ) : (
-                  <>
-                    <ShieldAlert className="status-icon danger-color" size={24} />
-                    <div>
-                      <h4>Tampering Detected</h4>
-                      <span className="sub">Compression differences indicating editing</span>
-                    </div>
-                  </>
-                )}
-              </div>
-              
-              <div className="score-block" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '12px 0 4px' }}>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                  <span className="score-label" style={{ fontSize: '0.85rem' }}>Image Integrity Risk Score:</span>
-                  <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Hover meter to inspect heuristic audit factors</span>
-                </div>
-                <RiskScoreMeter 
-                  score={result.risk_score} 
-                  size={96}
-                  strokeWidth={8}
-                  label=""
-                  breakdown={result.anomalies && result.anomalies.length > 0 ? result.anomalies : ["Uniform ELA compression profile", "Standard pixel density distribution"]}
-                />
-              </div>
-            </div>
-          )}
-
-          {/* AI Generation Detector Panel */}
-          {result && (
-            <div className={`glass-card result-summary-card ${result.is_ai_generated ? 'tampered' : 'clean'}`} style={{ marginTop: '16px' }}>
-              <div className="summary-header">
-                {result.is_ai_generated ? (
-                  <>
-                    <ShieldAlert className="status-icon danger-color" size={24} />
-                    <div>
-                      <h4>AI Generation Detected</h4>
-                      <span className="sub">Noise signature and metadata indicators</span>
-                    </div>
-                  </>
-                ) : (
-                  <>
-                    <CheckCircle className="status-icon success-color" size={24} />
-                    <div>
-                      <h4>Natural Capture</h4>
-                      <span className="sub">No synthetic generation indicators found</span>
-                    </div>
-                  </>
-                )}
-              </div>
-              
-              <div className="score-block">
-                <span className="score-label">AI Generation Probability:</span>
-                <span className={`score-value ${result.is_ai_generated ? 'danger-color' : 'success-color'}`}>
-                  {result.ai_probability || 0}%
-                </span>
-              </div>
-
-              {result.ai_indicators && result.ai_indicators.length > 0 && (
-                <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginTop: '8px', borderTop: '1px solid var(--border-glass)', paddingTop: '8px' }}>
-                  <span style={{ fontWeight: 600, display: 'block', marginBottom: '4px' }}>AI Detection Indicators:</span>
-                  <ul style={{ paddingLeft: '16px', margin: 0 }}>
-                    {result.ai_indicators.map((ind, idx) => (
-                      <li key={idx} style={{ marginBottom: '2px' }}>{ind}</li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* Engine D — PRNU Camera Fingerprint */}
-          {result && result.prnu && (
-            <div className={`glass-card result-summary-card ${result.prnu.prnu_risk > 30 ? 'tampered' : 'clean'}`} style={{ marginTop: '16px' }}>
-              <div className="summary-header">
-                {result.prnu.prnu_risk > 30 ? <ShieldAlert className="status-icon danger-color" size={24} /> : <CheckCircle className="status-icon success-color" size={24} />}
-                <div>
-                  <h4>PRNU Camera Analysis</h4>
-                  <span className="sub">Sensor pattern noise fingerprint (Engine D)</span>
-                </div>
-              </div>
-              <div className="score-block">
-                <span className="score-label">PRNU Risk:</span>
-                <span className={`score-value ${result.prnu.prnu_risk > 30 ? 'danger-color' : 'success-color'}`}>{result.prnu.prnu_risk}%</span>
-              </div>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px', fontSize: '0.8rem', marginTop: '8px' }}>
-                <div><span style={{ color: 'var(--text-muted)' }}>Noise Std:</span> <span style={{ fontWeight: 600 }}>{result.prnu.noise_std ?? '—'}</span></div>
-                <div><span style={{ color: 'var(--text-muted)' }}>Anisotropy:</span> <span style={{ fontWeight: 600 }}>{result.prnu.spatial_anisotropy ?? '—'}</span></div>
-                <div><span style={{ color: 'var(--text-muted)' }}>DCT Entropy:</span> <span style={{ fontWeight: 600 }}>{result.prnu.dct_histogram_entropy ?? '—'}</span></div>
-                <div><span style={{ color: 'var(--text-muted)' }}>Level:</span> <span>{result.prnu.prnu_risk > 30 ? 'Synthetic Suspect' : 'Camera Consistent'}</span></div>
-              </div>
-              {result.prnu.prnu_signals && result.prnu.prnu_signals.length > 0 && (
-                <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginTop: '8px', borderTop: '1px solid var(--border-glass)', paddingTop: '8px' }}>
-                  <ul style={{ paddingLeft: '16px', margin: 0 }}>
-                    {result.prnu.prnu_signals.map((s, i) => <li key={i} style={{ marginBottom: '2px' }}>{s}</li>)}
-                  </ul>
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* Engine G — Watermark / C2PA */}
-          {result && result.watermark && (
-            <div className={`glass-card result-summary-card ${result.watermark.watermark_detected ? 'tampered' : 'clean'}`} style={{ marginTop: '16px' }}>
-              <div className="summary-header">
-                {result.watermark.watermark_detected ? <ShieldAlert className="status-icon danger-color" size={24} /> : <CheckCircle className="status-icon success-color" size={24} />}
-                <div>
-                  <h4>Watermark / C2PA</h4>
-                  <span className="sub">Invisible AI credentials (Engine G)</span>
-                </div>
-                <span style={{ marginLeft: 'auto', fontSize: '0.7rem', padding: '4px 8px', borderRadius: '12px', background: result.watermark.watermark_detected ? 'rgba(244,63,94,0.15)' : 'rgba(16,185,129,0.15)', color: result.watermark.watermark_detected ? 'var(--rose)' : 'var(--emerald)', fontWeight: 700 }}>
-                  {result.watermark.watermark_detected ? 'DETECTED' : 'NONE'}
-                </span>
-              </div>
-              <div style={{ fontSize: '0.8rem', marginTop: '6px' }}>
-                {result.watermark.watermark_type && <div><span style={{ color: 'var(--text-muted)' }}>Type:</span> {result.watermark.watermark_type}</div>}
-                {result.watermark.ai_tool_identified && <div><span style={{ color: 'var(--text-muted)' }}>AI Tool:</span> <strong>{result.watermark.ai_tool_identified}</strong></div>}
-                <div><span style={{ color: 'var(--text-muted)' }}>Confidence:</span> {result.watermark.confidence || 0}%</div>
-              </div>
-              {result.watermark.watermark_signals && result.watermark.watermark_signals.length > 0 && (
-                <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginTop: '8px', borderTop: '1px solid var(--border-glass)', paddingTop: '8px' }}>
-                  <ul style={{ paddingLeft: '16px', margin: 0 }}>
-                    {result.watermark.watermark_signals.map((s, i) => <li key={i} style={{ marginBottom: '2px' }}>{s}</li>)}
-                  </ul>
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* Engine A — CLIP Coherence */}
-          {result && result.clip_coherence && (
-            <div className={`glass-card result-summary-card ${result.clip_coherence.is_incoherent ? 'tampered' : 'clean'}`} style={{ marginTop: '16px' }}>
-              <div className="summary-header">
-                {result.clip_coherence.is_incoherent ? <ShieldAlert className="status-icon danger-color" size={24} /> : <CheckCircle className="status-icon success-color" size={24} />}
-                <div>
-                  <h4>CLIP Semantic Coherence</h4>
-                  <span className="sub">Vision-language sanity probes (Engine A)</span>
-                </div>
-                {!result.clip_coherence.clip_available && <span style={{ marginLeft: 'auto', fontSize: '0.65rem', padding: '3px 7px', borderRadius: '10px', background: 'var(--bg-muted)', color: 'var(--text-muted)' }}>OFFLINE</span>}
-              </div>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: '8px' }}>
-                <div style={{ fontSize: '0.85rem' }}>
-                  <div><span style={{ color: 'var(--text-muted)' }}>Coherence:</span> <strong>{result.clip_coherence.coherence_score}</strong></div>
-                  <div><span style={{ color: 'var(--text-muted)' }}>Incoherence Risk:</span> <strong style={{ color: result.clip_coherence.incoherence_risk > 50 ? 'var(--rose)' : 'var(--emerald)' }}>{result.clip_coherence.incoherence_risk}%</strong></div>
-                </div>
-                <RiskScoreMeter score={Math.round(result.clip_coherence.coherence_score * 100)} size={72} strokeWidth={6} label="Coherence" breakdown={result.clip_coherence.clip_signals} />
-              </div>
-              {result.clip_coherence.clip_signals && result.clip_coherence.clip_signals.length > 0 && (
-                <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginTop: '8px', borderTop: '1px solid var(--border-glass)', paddingTop: '8px' }}>
-                  <ul style={{ paddingLeft: '16px', margin: 0 }}>
-                    {result.clip_coherence.clip_signals.map((s, i) => <li key={i} style={{ marginBottom: '2px' }}>{s}</li>)}
-                  </ul>
-                  {result.clip_coherence.probe_results && result.clip_coherence.probe_results.length > 0 && (
-                    <details style={{ marginTop: '6px' }}>
-                      <summary style={{ cursor: 'pointer', fontWeight: 600, color: 'var(--text-primary)' }}>Probe breakdown ({result.clip_coherence.probe_results.length})</summary>
-                      <ul style={{ paddingLeft: '16px', margin: '6px 0 0' }}>
-                        {result.clip_coherence.probe_results.slice(0,6).map((p, i) => <li key={i} style={{ fontSize: '0.75rem' }}>[{p.type}] {p.probe} → {p.similarity}</li>)}
-                      </ul>
-                    </details>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
         </div>
 
-        {/* Visualizer Column */}
-        <div className="visualizer-column animate-fade-in cascade-3">
-          {result ? (
-            <div className="glass-card viewer-card">
-              <div className="viewer-header" style={{ flexWrap: 'wrap', gap: '10px' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                  <h3>ELA Comparison Console</h3>
-                  {/* Mode Selector Toggle */}
-                  <div style={{ display: 'inline-flex', background: 'var(--bg-muted)', padding: '2px', borderRadius: '6px' }}>
-                    <button
-                      type="button"
-                      className={`btn btn-sm ${compareMode === 'overlay' ? 'btn-primary' : 'btn-text'}`}
-                      style={{ padding: '3px 8px', fontSize: '0.75rem' }}
-                      onClick={() => setCompareMode('overlay')}
-                      title="Overlay ELA Transparency"
-                    >
-                      <Layers size={13} style={{ marginRight: '4px' }} /> Overlay
-                    </button>
-                    <button
-                      type="button"
-                      className={`btn btn-sm ${compareMode === 'split' ? 'btn-primary' : 'btn-text'}`}
-                      style={{ padding: '3px 8px', fontSize: '0.75rem' }}
-                      onClick={() => setCompareMode('split')}
-                      title="Side-by-Side Split Diff Slider"
-                    >
-                      <Columns size={13} style={{ marginRight: '4px' }} /> Split Diff
-                    </button>
-                  </div>
-                </div>
+        {/* Report Column: Progress/Error or Outcome -> Findings -> Evidence -> Export */}
+        <div className="scanner-report-col">
+          <ScanStatus
+            loading={loading}
+            loadingLabel="Analyzing image compression & headers…"
+            progress={wsProgress}
+            error={scanError}
+            onRetry={lastAction}
+          />
 
-                {compareMode === 'overlay' ? (
-                  <div className="opacity-slider-group">
-                    <Sliders size={16} className="slider-icon" />
-                    <span className="slider-label">Overlay ELA: {opacity}%</span>
-                    <input 
-                      type="range" 
-                      min="0" 
-                      max="100" 
-                      value={opacity}
-                      onChange={(e) => setOpacity(e.target.value)}
-                      className="opacity-range"
-                    />
-                  </div>
-                ) : (
-                  <div className="opacity-slider-group">
-                    <Sliders size={16} className="slider-icon" />
-                    <span className="slider-label">Split Position: {splitSlider}%</span>
-                    <input 
-                      type="range" 
-                      min="0" 
-                      max="100" 
-                      value={splitSlider}
-                      onChange={(e) => setSplitSlider(e.target.value)}
-                      className="opacity-range"
-                    />
-                  </div>
-                )}
-              </div>
+          {!loading && !scanError && outcome && (
+            <>
+              <ResultSummary
+                outcome={outcome}
+                target={displayData.filename || displayData.source_url}
+                isSample={isSample}
+                sampleLabel="Local demo · Sample image report (no upload made)"
+                extraBadges={
+                  extraChips.length > 0 && (
+                    <>
+                      {extraChips.map((chip) => (
+                        <span key={chip} className="outcome-chip">
+                          {chip}
+                        </span>
+                      ))}
+                    </>
+                  )
+                }
+              />
 
-              <div className="viewer-display">
-                {compareMode === 'overlay' ? (
-                  <div className="image-stack">
-                    {/* Original Base Image */}
-                    <img 
-                      src={result.original} 
-                      alt="Original" 
-                      className="viewer-base-image"
-                    />
-                    {/* ELA Transparency Overlay Layer */}
-                    <div 
-                      className="viewer-ela-layer"
-                      style={{ 
-                        opacity: opacity / 100,
-                        backgroundImage: `url(${result.ela})`
-                      }}
-                    ></div>
+              {/* 3. Visual Evidence: Prominent Before/After Compression Overlay */}
+              <section className="glass-card evidence-card viewer-card" aria-labelledby="image-evidence-heading">
+                <div className="viewer-header">
+                  <div>
+                    <h3 id="image-evidence-heading" className="section-card-title">
+                      Before / after compression comparison
+                    </h3>
+                    <span className="viewer-sub">
+                      Bright areas highlight regions that re-compress differently from their surroundings.
+                    </span>
                   </div>
-                ) : (
-                  <div className="image-stack split-diff-stack" style={{ position: 'relative', overflow: 'hidden' }}>
-                    {/* Base Clean Image */}
-                    <img 
-                      src={result.original} 
-                      alt="Original Source" 
-                      className="viewer-base-image"
-                      style={{ width: '100%', height: 'auto', display: 'block' }}
-                    />
-                    {/* Cropped ELA Layer on Top */}
-                    <div 
-                      style={{ 
-                        position: 'absolute',
-                        top: 0,
-                        bottom: 0,
-                        left: 0,
-                        width: `${splitSlider}%`,
-                        overflow: 'hidden',
-                        borderRight: '2px solid var(--accent)',
-                        boxShadow: '4px 0 16px rgba(56, 189, 248, 0.4)'
-                      }}
-                    >
-                      <img 
-                        src={result.ela} 
-                        alt="ELA Forensic Analysis" 
-                        style={{ 
-                          width: '100%',
-                          minWidth: '100%',
-                          height: 'auto',
-                          display: 'block',
-                          maxWidth: 'none'
+
+                  <div className="compare-controls-bar">
+                    <div className="compare-mode-group" role="group" aria-label="Comparison view mode">
+                      <button
+                        type="button"
+                        aria-pressed={compareMode === 'overlay'}
+                        className={`btn btn-sm ${compareMode === 'overlay' ? 'btn-primary' : 'btn-secondary'}`}
+                        onClick={() => setCompareMode('overlay')}
+                      >
+                        <Layers size={14} aria-hidden="true" />
+                        <span>Overlay</span>
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={compareMode === 'split'}
+                        className={`btn btn-sm ${compareMode === 'split' ? 'btn-primary' : 'btn-secondary'}`}
+                        onClick={() => setCompareMode('split')}
+                      >
+                        <Columns size={14} aria-hidden="true" />
+                        <span>Split diff</span>
+                      </button>
+                    </div>
+
+                    <div className="opacity-slider-group">
+                      <Sliders size={15} className="slider-icon" aria-hidden="true" />
+                      <label htmlFor="ela-compare-range" className="slider-label">
+                        {compareMode === 'overlay'
+                          ? `ELA overlay: ${opacity}%`
+                          : `Split position: ${splitSlider}%`}
+                      </label>
+                      <input
+                        id="ela-compare-range"
+                        type="range"
+                        min={0}
+                        max={100}
+                        step={1}
+                        value={activeSliderVal}
+                        aria-valuetext={`${activeSliderVal}%`}
+                        onChange={(e) => {
+                          const val = Number(e.target.value);
+                          if (compareMode === 'overlay') setOpacity(val);
+                          else setSplitSlider(val);
                         }}
+                        className="opacity-range"
                       />
                     </div>
                   </div>
-                )}
+                </div>
 
-                <div className="display-legend">
+                <div className="viewer-display">
                   {compareMode === 'overlay' ? (
-                    <>
-                      <span>← Original Image</span>
-                      <span>Tampered ELA Highlights (glowing zones indicate pixel changes) →</span>
-                    </>
+                    <div className="image-stack">
+                      <img
+                        src={displayData.original}
+                        alt="Original uploaded or sample image"
+                        className="viewer-base-image"
+                      />
+                      <img
+                        src={displayData.ela}
+                        alt="Error Level Analysis compression map"
+                        className="viewer-ela-overlay-img"
+                        style={{ opacity: opacity / 100 }}
+                      />
+                    </div>
                   ) : (
-                    <>
-                      <span>◀ Left: Forensic ELA Spectrum ({splitSlider}%)</span>
-                      <span>Right: Original Capture ▶</span>
-                    </>
+                    <div className="image-stack split-diff-stack">
+                      <img
+                        src={displayData.original}
+                        alt="Original image (right side)"
+                        className="viewer-base-image"
+                      />
+                      <img
+                        src={displayData.ela}
+                        alt="Error Level Analysis view (left side)"
+                        className="viewer-ela-overlay-img"
+                        style={{
+                          clipPath: `inset(0 ${100 - splitSlider}% 0 0)`,
+                        }}
+                      />
+                      <div
+                        className="split-divider-line"
+                        style={{ left: `${splitSlider}%` }}
+                        aria-hidden="true"
+                      />
+                    </div>
                   )}
-                </div>
-              </div>
 
-              {/* AI Generation Detector Section */}
-              <div className="anomalies-section" style={{
-                background: result.is_ai_generated ? 'rgba(244, 63, 94, 0.03)' : 'rgba(16, 185, 129, 0.03)',
-                borderColor: result.is_ai_generated ? 'rgba(244, 63, 94, 0.15)' : 'rgba(16, 185, 129, 0.15)',
-                color: result.is_ai_generated ? 'var(--rose)' : 'var(--emerald)',
-                marginTop: '16px'
-              }}>
-                <h4 style={{ color: result.is_ai_generated ? 'var(--rose)' : 'var(--emerald)', marginBottom: '8px' }}>
-                  AI Generation Analysis: {result.is_ai_generated ? 'Synthetic Rendering Match' : 'Authentic/Natural Source'}
-                </h4>
-                <div style={{ fontSize: '1.1rem', fontWeight: 'bold', marginBottom: '8px', color: 'var(--text-primary)' }}>
-                  AI Probability: <span style={{ color: result.is_ai_generated ? 'var(--rose)' : 'var(--emerald)' }}>{result.ai_probability || 0}%</span>
+                  <div className="display-legend">
+                    {compareMode === 'overlay' ? (
+                      <>
+                        <span>0% = Original image</span>
+                        <span>100% = Compression difference (ELA)</span>
+                      </>
+                    ) : (
+                      <>
+                        <span>Left: ELA map ({splitSlider}%)</span>
+                        <span>Right: Original ({100 - splitSlider}%)</span>
+                      </>
+                    )}
+                  </div>
                 </div>
-                {result.ai_indicators && result.ai_indicators.length > 0 && (
-                  <div style={{ fontSize: '0.825rem', color: 'var(--text-secondary)', marginTop: '8px', borderTop: '1px solid var(--border-glass)', paddingTop: '8px' }}>
-                    <span style={{ fontWeight: 600, display: 'block', marginBottom: '4px', color: 'var(--text-primary)' }}>AI Signatures Found:</span>
-                    <ul style={{ paddingLeft: '16px', margin: 0 }}>
-                      {result.ai_indicators.map((ind, idx) => (
-                        <li key={idx} style={{ marginBottom: '2px', color: 'var(--text-secondary)' }}>{ind}</li>
-                      ))}
-                    </ul>
+
+                {/* Technical details disclosure */}
+                <details className="tech-details-disclosure">
+                  <summary>Technical details</summary>
+                  <div className="tech-details-body">
+                    {displayData.metadata && (
+                      <div>
+                        <h4 className="tech-subhead">EXIF &amp; header metadata</h4>
+                        <div className="metadata-grid">
+                          {Object.entries(displayData.metadata).map(([key, val]) => (
+                            <div key={key} className="meta-row">
+                              <span className="meta-key">{key}</span>
+                              <span className="meta-value">{String(val)}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {displayData.prnu && (
+                      <div>
+                        <h4 className="tech-subhead">PRNU camera sensor metrics</h4>
+                        <div className="metadata-grid">
+                          <div className="meta-row">
+                            <span className="meta-key">PRNU indicator</span>
+                            <span className="meta-value">{displayData.prnu.prnu_risk}/100</span>
+                          </div>
+                          <div className="meta-row">
+                            <span className="meta-key">Noise std (σ)</span>
+                            <span className="meta-value">{displayData.prnu.noise_std ?? '—'}</span>
+                          </div>
+                          <div className="meta-row">
+                            <span className="meta-key">Bayer CFA index</span>
+                            <span className="meta-value">{displayData.prnu.bayer_cfa_periodicity ?? '—'}</span>
+                          </div>
+                          <div className="meta-row">
+                            <span className="meta-key">Corr energy (PCE)</span>
+                            <span className="meta-value">{displayData.prnu.pce ?? '—'}</span>
+                          </div>
+                        </div>
+                        {displayData.prnu.sensor_noise_preview && (
+                          <div className="sensor-preview-row">
+                            <img
+                              src={displayData.prnu.sensor_noise_preview}
+                              alt="Extracted sensor noise residual"
+                              className="sensor-preview-thumb"
+                            />
+                            <span>High-frequency residual extraction (amplified 7×)</span>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {(displayData.c2pa || displayData.watermark?.c2pa) && (() => {
+                      const c2pa = displayData.c2pa || displayData.watermark.c2pa;
+                      return (
+                        <div>
+                          <h4 className="tech-subhead">C2PA provenance &amp; credentials</h4>
+                          <div className="metadata-grid">
+                            <div className="meta-row">
+                              <span className="meta-key">Verdict</span>
+                              <span className="meta-value">{c2pa.verdict || 'UNSIGNED_MEDIA'}</span>
+                            </div>
+                            <div className="meta-row">
+                              <span className="meta-key">Manifest store</span>
+                              <span className="meta-value">{c2pa.has_c2pa ? 'Present' : 'None'}</span>
+                            </div>
+                            {c2pa.claim_generator && (
+                              <div className="meta-row">
+                                <span className="meta-key">Claim tool</span>
+                                <span className="meta-value">{c2pa.claim_generator}</span>
+                              </div>
+                            )}
+                            {c2pa.issuer && (
+                              <div className="meta-row">
+                                <span className="meta-key">Issuer</span>
+                                <span className="meta-value">{c2pa.issuer}</span>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })()}
+
+                    {displayData.clip_coherence && (
+                      <div>
+                        <h4 className="tech-subhead">CLIP semantic coherence</h4>
+                        <div className="metadata-grid">
+                          <div className="meta-row">
+                            <span className="meta-key">Availability</span>
+                            <span className="meta-value">
+                              {displayData.clip_coherence.clip_available ? 'Available' : 'Disabled / Unavailable'}
+                            </span>
+                          </div>
+                          <div className="meta-row">
+                            <span className="meta-key">Coherence score</span>
+                            <span className="meta-value">{displayData.clip_coherence.coherence_score}</span>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </details>
+              </section>
+
+              {/* 4. Export */}
+              <section className="glass-card export-card" aria-labelledby="image-export-heading">
+                <h3 id="image-export-heading" className="section-card-title">
+                  Export
+                </h3>
+                {isSample ? (
+                  <p className="sample-export-note">
+                    <Info size={14} aria-hidden="true" />
+                    <span>Upload or scan your own image to export a JSON report or PDF certificate.</span>
+                  </p>
+                ) : (
+                  <div className="export-row">
+                    <button type="button" onClick={exportJSON} className="btn btn-secondary btn-sm">
+                      Export JSON report
+                    </button>
+                    <button type="button" onClick={exportPDF} className="btn btn-primary btn-sm">
+                      Export PDF certificate
+                    </button>
                   </div>
                 )}
-              </div>
-
-              {/* Anomalies List */}
-              {!result.is_clean && result.anomalies && (
-                <div className="anomalies-section">
-                  <h4>Flagged Integrity Risks</h4>
-                  <ul className="anomalies-list">
-                    {result.anomalies.map((anom, idx) => (
-                      <li key={idx}><span className="bullet"></span> {anom}</li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-
-              {/* Metadata Panel */}
-              <div className="metadata-section">
-                <h4>EXIF Metadata Header Tree</h4>
-                <div className="metadata-grid">
-                  {Object.entries(result.metadata).map(([key, val]) => (
-                    <div key={key} className="meta-row">
-                      <span className="meta-key">{key}</span>
-                      <span className="meta-value">{val}</span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-
-              {/* Export Buttons */}
-              <div className="export-actions-group" style={{ display: 'flex', gap: '12px', marginTop: '24px', borderTop: '1px solid var(--border-glass)', paddingTop: '20px' }}>
-                <button onClick={exportJSON} className="btn btn-secondary btn-sm" style={{ flex: 1 }}>
-                  Export JSON Report
-                </button>
-                <button onClick={exportPDF} className="btn btn-primary btn-sm" style={{ flex: 1 }}>
-                  Export PDF Certificate
-                </button>
-              </div>
-
-
-            </div>
-          ) : (
-            <div className="glass-card viewer-placeholder">
-              <FileImage size={64} className="placeholder-icon" />
-              <h3>Visualizer Inactive</h3>
-              <p>Upload a file to inspect metadata logs and view the ELA grid overlay.</p>
-            </div>
+              </section>
+            </>
           )}
         </div>
-
       </div>
 
       {showCert && result && (
-        <CertificateModal
-          result={result}
-          scanType="image"
-          onClose={() => setShowCert(false)}
-        />
+        <CertificateModal result={result} scanType="image" onClose={() => setShowCert(false)} />
       )}
     </div>
   );

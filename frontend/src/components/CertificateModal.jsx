@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import { useState } from 'react';
 import { ShieldCheck, X, Printer } from 'lucide-react';
 import './CertificateModal.css';
 
@@ -15,6 +15,7 @@ export default function CertificateModal({ result, scanType, onClose }) {
   const riskColor = result.risk_score < 40 ? '#10b981' : result.risk_score < 70 ? '#f59e0b' : '#ef4444';
   const unavailable = result.risk_level === 'Analysis Unavailable';
   const riskLevelColor = unavailable ? '#f59e0b' : riskColor;
+  const hasScore = !unavailable && typeof result.risk_score === 'number' && Number.isFinite(result.risk_score);
 
   return (
     <div className="certificate-overlay" onClick={onClose}>
@@ -38,16 +39,20 @@ export default function CertificateModal({ result, scanType, onClose }) {
 
             <div className="cert-status-row" style={{ borderLeftColor: unavailable ? '#f59e0b' : riskColor }}>
               <div className="cert-status-info">
-                <span className="cert-label">Status</span>
+                <span className="cert-label">Outcome</span>
                 <span className="cert-status-text" style={{ color: riskLevelColor }}>
                   {unavailable
                     ? 'INCONCLUSIVE - Analysis Unavailable'
-                    : result.is_clean ? 'PASSED - No Tampering Found' : 'FAILED - Tampering Detected'}
+                    : result.is_clean
+                    ? 'NO OBVIOUS INDICATORS FOUND'
+                    : 'RISK INDICATORS FLAGGED'}
                 </span>
               </div>
               <div className="cert-risk-section">
-                <span className="cert-label">Risk Score</span>
-                <span className="cert-risk-value" style={{ color: riskColor }}>{result.risk_score}%</span>
+                <span className="cert-label">Indicator Score</span>
+                <span className="cert-risk-value" style={{ color: unavailable ? '#94a3b8' : riskColor }}>
+                  {hasScore ? `${Math.round(result.risk_score)}/100` : 'Omitted'}
+                </span>
               </div>
             </div>
 
@@ -104,8 +109,10 @@ export default function CertificateModal({ result, scanType, onClose }) {
             )}
 
             <div className="cert-footer-text">
-              <p>This certificate verifies the authenticity analysis performed by shieldAI's security scanning engines.</p>
-              <p className="cert-disclaimer">Results are based on computational analysis and should be used as reference only.</p>
+              <p>This summary documents automated heuristic checks performed by ShieldAI.</p>
+              <p className="cert-disclaimer">
+                Scores are heuristic indicators, not proof or calibrated probabilities, and must not be relied upon as definitive verification.
+              </p>
             </div>
           </div>
         </div>

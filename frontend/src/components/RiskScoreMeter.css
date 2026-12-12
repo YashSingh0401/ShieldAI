@@ -3,7 +3,6 @@
   flex-direction: column;
   align-items: center;
   gap: 8px;
-  user-select: none;
   position: relative;
 }
 
@@ -12,7 +11,6 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  cursor: help;
 }
 
 .meter-svg {
@@ -22,13 +20,13 @@
 
 .meter-track {
   fill: none;
-  stroke: var(--bg-muted, rgba(255, 255, 255, 0.08));
+  stroke: var(--bg-muted, rgba(148, 163, 184, 0.2));
 }
 
 .meter-fill {
   fill: none;
   stroke-linecap: round;
-  transition: stroke-dashoffset 0.4s ease, stroke 0.3s ease;
+  transition: stroke-dashoffset 0.35s ease, stroke 0.25s ease;
 }
 
 .meter-content {
@@ -42,103 +40,87 @@
 }
 
 .meter-number {
-  font-size: 1.55rem;
+  font-size: 1.4rem;
   font-weight: 800;
-  font-family: var(--font-mono, monospace);
+  font-family: var(--font-mono);
   line-height: 1;
-  letter-spacing: -0.5px;
 }
 
 .meter-percent {
-  font-size: 0.8rem;
+  font-size: 0.72rem;
   font-weight: 600;
   margin-left: 1px;
+  opacity: 0.85;
 }
 
 .meter-status {
   font-size: 0.65rem;
-  color: var(--text-muted, #94a3b8);
+  color: var(--text-muted);
   font-weight: 700;
   text-transform: uppercase;
-  letter-spacing: 0.5px;
-  margin-top: 2px;
+  letter-spacing: 0.04em;
+  margin-top: 3px;
 }
 
 .meter-label {
   font-size: 0.75rem;
   font-weight: 600;
-  color: var(--text-secondary, #94a3b8);
-  text-transform: uppercase;
-  letter-spacing: 0.5px;
+  color: var(--text-secondary);
 }
 
-/* Tooltip Styling */
-.score-breakdown-tooltip {
-  position: absolute;
-  bottom: calc(100% + 12px);
-  left: 50%;
-  transform: translateX(-50%);
-  width: 280px;
-  padding: 14px 16px;
-  background: var(--bg-card, rgba(15, 23, 42, 0.95)) !important;
-  border: 1px solid var(--border, rgba(255, 255, 255, 0.15)) !important;
-  border-radius: var(--radius-sm, 10px);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
-  backdrop-filter: blur(16px);
-  z-index: 9999;
-  text-align: left;
-  animation: tooltipFadeIn 0.2s cubic-bezier(0.16, 1, 0.3, 1) forwards;
-  pointer-events: none;
-}
-
-.score-breakdown-tooltip::after {
-  content: '';
-  position: absolute;
-  top: 100%;
-  left: 50%;
-  transform: translateX(-50%);
-  border-width: 6px;
-  border-style: solid;
-  border-color: var(--border, rgba(255, 255, 255, 0.15)) transparent transparent transparent;
-}
-
-@keyframes tooltipFadeIn {
-  from {
-    opacity: 0;
-    transform: translate(-50%, 6px);
-  }
-  to {
-    opacity: 1;
-    transform: translate(-50%, 0);
-  }
-}
-
-.tooltip-header {
+.meter-breakdown-control {
   display: flex;
+  flex-direction: column;
   align-items: center;
-  justify-content: space-between;
-  margin-bottom: 6px;
+  gap: 8px;
+  width: 100%;
 }
 
-.tooltip-title {
-  font-size: 0.8rem;
-  font-weight: 700;
-  color: var(--text-primary, #fff);
-  letter-spacing: 0.3px;
+.meter-breakdown-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 6px 12px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--bg-widget-subtle);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
 }
 
-.tooltip-badge {
-  font-size: 0.7rem;
-  font-weight: 800;
-  color: #fff;
-  padding: 2px 6px;
-  border-radius: 4px;
+.meter-breakdown-toggle:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.meter-breakdown-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.chevron-rotated {
+  transform: rotate(180deg);
+}
+
+.score-breakdown-panel {
+  width: 100%;
+  max-width: 320px;
+  padding: 12px 14px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  text-align: left;
 }
 
 .tooltip-sub {
-  font-size: 0.725rem;
-  color: var(--text-muted, #94a3b8);
-  margin-bottom: 8px;
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+  margin: 0 0 8px 0;
+  line-height: 1.4;
 }
 
 .breakdown-list {
@@ -154,16 +136,16 @@
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  font-size: 0.75rem;
-  color: var(--text-secondary, #cbd5e1);
-  line-height: 1.35;
+  font-size: 0.78rem;
+  color: var(--text-primary);
+  line-height: 1.4;
 }
 
 .factor-dot {
-  width: 5px;
-  height: 5px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
-  margin-top: 4px;
+  margin-top: 5px;
   flex-shrink: 0;
 }
 

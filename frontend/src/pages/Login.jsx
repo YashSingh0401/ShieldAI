@@ -1,23 +1,46 @@
-import React, { useState, useEffect } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useState, useEffect, useRef, useCallback } from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { ShieldCheck, Lock, ArrowRight, ShieldAlert, Zap } from 'lucide-react';
 import { api, setToken, setStoredUser } from '../api/client.js';
+import { createGuestUser, isGuestUser } from '../utils/authSession.js';
 import './Login.css';
+
+function getRedirectTarget(location) {
+  const from = location.state?.from;
+  if (
+    typeof from === 'string' &&
+    from.startsWith('/') &&
+    !from.startsWith('//') &&
+    from !== '/login' &&
+    from !== '/admin-login'
+  ) {
+    return from;
+  }
+  const current = `${location.pathname || ''}${location.search || ''}`;
+  if (current && current !== '/login' && current !== '/admin-login') {
+    return current;
+  }
+  return '/dashboard';
+}
 
 export default function Login({ onLogin, user }) {
   const navigate = useNavigate();
+  const location = useLocation();
   const [googleLoading, setGoogleLoading] = useState(false);
   const [loadingTitle, setLoadingTitle] = useState('Connecting Google Account');
   const [loadingMessage, setLoadingMessage] = useState('Verifying your account details securely...');
   const [authError, setAuthError] = useState('');
 
-  useEffect(() => {
-    if (user) {
-      navigate('/dashboard');
-    }
-  }, [user, navigate]);
+  const redirectTarget = getRedirectTarget(location);
+  const isAuthenticatedUser = Boolean(user && !isGuestUser(user));
 
-  const handleCredentialResponse = async (response) => {
+  useEffect(() => {
+    if (isAuthenticatedUser) {
+      navigate(redirectTarget, { replace: true });
+    }
+  }, [isAuthenticatedUser, navigate, redirectTarget]);
+
+  const handleCredentialResponse = useCallback(async (response) => {
     setAuthError('');
     setLoadingTitle('Connecting Google Account');
     setLoadingMessage('Verifying your Google token securely...');
@@ -28,22 +51,27 @@ export default function Login({ onLogin, user }) {
       setStoredUser(data.user);
       onLogin(data.user);
       setGoogleLoading(false);
-      navigate('/dashboard');
+      navigate(redirectTarget, { replace: true });
     } catch (err) {
       console.error("Google authentication failed:", err);
       setAuthError(err.message || "Verification of Google accounts failed.");
       setGoogleLoading(false);
     }
-  };
+  }, [navigate, onLogin, redirectTarget]);
+
+  const credentialCallbackRef = useRef(handleCredentialResponse);
+  useEffect(() => {
+    credentialCallbackRef.current = handleCredentialResponse;
+  }, [handleCredentialResponse]);
 
   const handleGuestLogin = () => {
-    const guestUser = {
-      id: "guest-user",
-      name: "Security Guest User",
-      email: "guest@shieldai.internal",
-    };
+    const guestUser = createGuestUser();
+    setToken(null);
+    localStorage.removeItem('shield_admin_token');
+    localStorage.removeItem('shield_admin_user');
+    setStoredUser(guestUser);
     onLogin(guestUser);
-    navigate('/dashboard');
+    navigate(redirectTarget, { replace: true });
   };
 
   useEffect(() => {
@@ -55,19 +83,22 @@ export default function Login({ onLogin, user }) {
           
           google.accounts.id.initialize({
             client_id: client_id,
-            callback: handleCredentialResponse
+            callback: (resp) => credentialCallbackRef.current(resp)
           });
 
-          google.accounts.id.renderButton(
-            document.getElementById("google-signin-btn-div"),
-            { 
-              theme: "filled_blue", 
-              size: "large",
-              width: 340,
-              text: "signin_with",
-              shape: "rectangular"
-            }
-          );
+          const btnHost = document.getElementById("google-signin-btn-div");
+          if (btnHost) {
+            google.accounts.id.renderButton(
+              btnHost,
+              {
+                theme: "filled_blue",
+                size: "large",
+                width: 340,
+                text: "signin_with",
+                shape: "rectangular"
+              }
+            );
+          }
         } catch (err) {
           console.error("Google Identity Services render error:", err);
         }
