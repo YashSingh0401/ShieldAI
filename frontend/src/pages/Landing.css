@@ -139,46 +139,38 @@
   align-items: center;
   justify-content: center;
   gap: 8px;
-  min-height: 44px;
+  min-height: 42px;
   padding: 8px 16px;
   border-radius: 10px;
   font-size: 0.86rem;
   font-weight: 700;
   cursor: pointer;
   text-decoration: none;
-  background: linear-gradient(
-    135deg,
-    rgba(56, 189, 248, 0.14) 0%,
-    rgba(99, 102, 241, 0.18) 100%
-  );
-  border: 1px solid rgba(56, 189, 248, 0.38);
-  color: var(--text-primary);
-  box-shadow: 0 2px 12px rgba(56, 189, 248, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.08);
-  transition: background 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease, color 0.2s ease;
+  background: linear-gradient(135deg, #0284c7 0%, #4f46e5 55%, #7c3aed 100%);
+  border: 1px solid rgba(125, 211, 252, 0.5);
+  color: #ffffff;
+  box-shadow:
+    0 4px 16px rgba(99, 102, 241, 0.35),
+    inset 0 1px 0 rgba(255, 255, 255, 0.25);
+  transition: filter 0.2s ease, transform 0.2s ease, box-shadow 0.2s ease;
 }
 
-.landing-nav-secondary-btn .signin-lead-icon {
-  color: var(--accent);
-}
-
+.landing-nav-secondary-btn .signin-lead-icon,
 .landing-nav-secondary-btn .signin-arrow-icon {
-  color: var(--text-secondary);
-  transition: transform 0.2s ease, color 0.2s ease;
+  color: #ffffff;
+  transition: transform 0.2s ease;
 }
 
 .landing-nav-secondary-btn:hover {
-  border-color: var(--accent);
-  background: linear-gradient(
-    135deg,
-    rgba(56, 189, 248, 0.24) 0%,
-    rgba(99, 102, 241, 0.26) 100%
-  );
-  box-shadow: 0 4px 18px rgba(56, 189, 248, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  filter: brightness(1.08);
+  transform: translateY(-1px);
+  box-shadow:
+    0 6px 22px rgba(99, 102, 241, 0.48),
+    inset 0 1px 0 rgba(255, 255, 255, 0.32);
   color: #ffffff;
 }
 
 .landing-nav-secondary-btn:hover .signin-arrow-icon {
-  color: var(--accent);
   transform: translateX(2px);
 }
 
