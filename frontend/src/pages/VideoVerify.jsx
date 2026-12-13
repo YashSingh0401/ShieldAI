@@ -253,9 +253,24 @@ export default function VideoVerify({ user, onVerify }) {
                   outcome={outcome}
                   target={result.filename}
                   extraBadges={
-                    result.c2pa?.has_c2pa && (
-                      <span className="outcome-chip">Content credentials: {result.c2pa.verdict}</span>
-                    )
+                    <>
+                      {typeof result.ai_analysis?.ai_probability === 'number' && (
+                        <span className="outcome-chip">
+                          AI frame likelihood: {result.ai_analysis.ai_probability}/100
+                        </span>
+                      )}
+                      {result.temporal_coherence?.uniform_reencode && (
+                        <span className="outcome-chip">Uniform re-encode flagged</span>
+                      )}
+                      {Array.isArray(result.frame_hotspots) && result.frame_hotspots.length > 0 && (
+                        <span className="outcome-chip">
+                          {result.frame_hotspots.length} spatial region(s) flagged
+                        </span>
+                      )}
+                      {result.c2pa?.has_c2pa && (
+                        <span className="outcome-chip">Content credentials: {result.c2pa.verdict}</span>
+                      )}
+                    </>
                   }
                 />
 
@@ -391,6 +406,48 @@ export default function VideoVerify({ user, onVerify }) {
                                 {result.temporal_coherence.median_ssim ?? '—'} / {result.temporal_coherence.min_ssim ?? '—'}
                               </span>
                             </div>
+                            {typeof result.temporal_coherence.native_blockiness_16 === 'number' && (
+                              <div className="meta-row">
+                                <span className="meta-key">16×16 / 8×8 blockiness</span>
+                                <span className="meta-value">
+                                  {result.temporal_coherence.native_blockiness_16} / {result.temporal_coherence.native_blockiness_8 ?? '—'}
+                                </span>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      )}
+
+                      {result.ai_analysis && (
+                        <div>
+                          <h4 className="tech-subhead">AI frame forensics</h4>
+                          <div className="metadata-grid">
+                            <div className="meta-row">
+                              <span className="meta-key">Engine</span>
+                              <span className="meta-value">{result.ai_analysis.model || 'Spectral-Sensor Forensics'}</span>
+                            </div>
+                            <div className="meta-row">
+                              <span className="meta-key">Mean / Peak AI score</span>
+                              <span className="meta-value">
+                                {result.ai_analysis.ai_probability}/100 (peak {result.ai_analysis.max_frame_probability ?? result.ai_analysis.ai_probability}/100)
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
+                      {Array.isArray(result.frame_hotspots) && result.frame_hotspots.length > 0 && (
+                        <div>
+                          <h4 className="tech-subhead">Localized spatial frame anomalies</h4>
+                          <div className="metadata-grid">
+                            {result.frame_hotspots.map((hs, idx) => (
+                              <div key={idx} className="meta-row">
+                                <span className="meta-key">Region #{idx + 1} · {hs.kind}</span>
+                                <span className="meta-value">
+                                  {hs.ratio}× · ({Math.round(hs.x * 100)}%, {Math.round(hs.y * 100)}%)
+                                </span>
+                              </div>
+                            ))}
                           </div>
                         </div>
                       )}

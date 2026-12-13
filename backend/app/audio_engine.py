@@ -28,9 +28,9 @@ def _ffmpeg_binary():
     return None
 
 
-def _decode_pcm(file_bytes: bytes, ext: str):
+def _decode_pcm(file_bytes: bytes, ext: str, target_sr: int = 16000):
     """
-    Decodes any supported audio container to 16-bit mono PCM at 16 kHz using ffmpeg.
+    Decodes any supported audio container to 16-bit mono PCM at `target_sr` Hz using ffmpeg.
     Returns (samples, None) on success or (None, error_message) on failure.
     """
     exe = _ffmpeg_binary()
@@ -48,7 +48,7 @@ def _decode_pcm(file_bytes: bytes, ext: str):
                 "-i", path,
                 "-f", "s16le",
                 "-ac", "1",
-                "-ar", "16000",
+                "-ar", str(int(target_sr)),
                 "-",
             ],
             capture_output=True,
@@ -131,32 +131,99 @@ def _pcm_stats(samples: np.ndarray) -> dict:
 
 def _sfm_highband(samples: np.ndarray, sr: int = 16000) -> float:
     """
-    Spectral flatness measure for the high-frequency band (8 kHz – Nyquist).
-
-    MP3/AAC re-encoding leaves two characteristic fingerprints:
-      - Hard cutoff variant:  energy above cutoff freq → near-zero SFM (silent floor).
-      - Noise-floor variant:  smeared quantisation noise → SFM close to 1.0 (noise-like).
-    Natural speech sits in the middle (~0.15–0.45).
-
-    Returns a float in [0, 1]. Values < 0.05 or > 0.70 are anomalous.
-    Returns 0.25 (neutral) if the signal is too short or SR too low.
+    Spectral flatness measure for the upper frequency band:
+      - Wideband (>= 32 kHz): isolates 10.5–18 kHz (where 64–128 kbps MP3/AAC hard-cuts or smears).
+      - Narrowband (~16 kHz): isolates 5.5–7.8 kHz.
+    Returns a float in [0, 1], or 0.25 (neutral) if the clip is too short or SR too low.
     """
     try:
         n = samples.size
-        if n < 2048 or sr < 16000:
-            return 0.25  # neutral — not enough data or too low SR for 8 kHz band
-        # Use the full signal for FFT stability
-        mag = np.abs(np.fft.rfft(samples.astype(np.float64))) + 1e-12
+        if n < 2048 or sr < 12000:
+            return 0.25
+        mag = np.abs(np.fft.rfft(samples.astype(np.float64) * np.hanning(n))) + 1e-12
         freqs = np.fft.rfftfreq(n, d=1.0 / sr)
-        # Isolate 8 kHz – Nyquist
-        mask = freqs >= 8000
+        if sr >= 32000:
+            mask = (freqs >= 10500) & (freqs <= min(18000.0, sr * 0.45))
+        else:
+            mask = (freqs >= 5500) & (freqs <= sr * 0.48)
         if mask.sum() < 16:
-            return 0.25  # band too narrow — neutral
+            return 0.25
         band = mag[mask]
         sfm = float(np.exp(np.mean(np.log(band))) / (np.mean(band) + 1e-12))
         return float(np.clip(sfm, 0.0, 1.0))
     except Exception:
         return 0.25
+
+
+def _probe_wideband_highfreq(file_bytes: bytes, ext: str, header_sample_rate: int = 0) -> dict:
+    """
+    Measure genuine upper-band spectral cutoff (10.5–20 kHz) without throwing away
+    frequencies above 8 kHz via 16 kHz downsampling.
+    """
+    out = {"sfm_highband": 0.25, "hf_dropoff_db": None, "er12": None, "wide_sr": 0}
+    try:
+        wide_samples = None
+        wide_sr = 0
+
+        # Fast path: uncompressed mono 16-bit PCM WAV >= 32 kHz
+        if ext == "wav" and len(file_bytes) > 44 and file_bytes[:4] == b"RIFF" and file_bytes[8:12] == b"WAVE":
+            import io
+            import wave
+            try:
+                with wave.open(io.BytesIO(file_bytes), "rb") as wf:
+                    sr_w = wf.getframerate()
+                    ch_w = wf.getnchannels()
+                    sw_w = wf.getsampwidth()
+                    if sr_w >= 32000 and sw_w == 2:
+                        pcm = np.frombuffer(wf.readframes(wf.getnframes()), dtype="<i2").astype(np.float64)
+                        if ch_w > 1 and pcm.size >= ch_w:
+                            pcm = pcm.reshape(-1, ch_w).mean(axis=1)
+                        wide_samples = pcm
+                        wide_sr = sr_w
+            except Exception:
+                wide_samples = None
+
+        if wide_samples is None and (header_sample_rate == 0 or header_sample_rate >= 32000):
+            decoded, _ = _decode_pcm(file_bytes, "." + ext if not ext.startswith(".") else ext, target_sr=44100)
+            if decoded is not None and decoded.size >= 4096:
+                wide_samples = decoded.astype(np.float64)
+                wide_sr = 44100
+
+        if wide_samples is None or wide_samples.size < 4096 or wide_sr < 32000:
+            return out
+
+        mag = np.abs(np.fft.rfft(wide_samples * np.hanning(wide_samples.size))) + 1e-12
+        freqs = np.fft.rfftfreq(wide_samples.size, d=1.0 / wide_sr)
+        sfm_hb = _sfm_highband(wide_samples, sr=wide_sr)
+
+        band_mid = mag[(freqs >= 4000) & (freqs < 10000)]
+        band_vhi = mag[(freqs >= 16000) & (freqs <= min(20000.0, wide_sr * 0.48))]
+        band_lo = mag[(freqs >= 1000) & (freqs < 8000)]
+        band_12 = mag[(freqs >= 12500) & (freqs <= min(20000.0, wide_sr * 0.48))]
+
+        drop_db = None
+        if band_mid.size >= 16 and band_vhi.size >= 16:
+            p_mid = float(np.mean(band_mid ** 2))
+            p_vhi = float(np.mean(band_vhi ** 2))
+            if p_mid > 1e-9:
+                drop_db = float(10.0 * np.log10(max(1e-12, p_vhi / p_mid)))
+
+        er12 = None
+        if band_lo.size >= 16 and band_12.size >= 16:
+            p_lo = float(np.mean(band_lo ** 2))
+            p_12 = float(np.mean(band_12 ** 2))
+            if p_lo > 1e-9:
+                er12 = float(p_12 / p_lo)
+
+        out.update({
+            "sfm_highband": round(sfm_hb, 4),
+            "hf_dropoff_db": round(drop_db, 2) if drop_db is not None else None,
+            "er12": round(er12, 4) if er12 is not None else None,
+            "wide_sr": int(wide_sr),
+        })
+        return out
+    except Exception:
+        return out
 
 def _compute_frequency_spectrum(samples: np.ndarray, sr: int = 16000, n_bins: int = 48) -> list:
     """Computes log-spaced frequency energy bins (0-8000 Hz) normalized to 0-100 for frontend visualization."""
@@ -566,8 +633,8 @@ def analyze_audio(filename: str, file_bytes: bytes) -> dict:
     compression_warnings = []
 
     if duration_sec < 0.7:
-        risk += 20
-        anomalies.append("Very short audio duration — insufficient for natural prosody analysis.")
+        risk = max(risk + 35, 52)
+        anomalies.append("Very short audio duration (<0.7s) — insufficient speech frames to validate natural prosody.")
 
     if stats["zcr_cv"] < 0.25:
         risk += 25
@@ -598,31 +665,32 @@ def analyze_audio(filename: str, file_bytes: bytes) -> dict:
         anomalies.append(f"Non-standard sample rate ({sample_rate} Hz) — atypical for consumer recordings.")
         compression_warnings.append(f"Unusual sample rate: {sample_rate} Hz")
 
-    # ── Phase 3: High-band SFM — MP3/AAC re-encode detection ─────────────────
-    sfm_hb = stats.get("sfm_highband", 0.25)
-    if sfm_hb < 0.05:
+    # ── Phase 5: Wideband High-Band SFM & Cutoff — MP3/AAC re-encode detection ──
+    wide_hb = _probe_wideband_highfreq(file_bytes, ext, header_sample_rate)
+    sfm_hb = wide_hb["sfm_highband"] if wide_hb.get("wide_sr", 0) >= 32000 else stats.get("sfm_highband", 0.25)
+    hf_dropoff_db = wide_hb.get("hf_dropoff_db")
+    er12 = wide_hb.get("er12")
+
+    if hf_dropoff_db is not None and hf_dropoff_db <= -8.5 and (sfm_hb < 0.45 or (er12 is not None and er12 < 0.35)):
+        risk += 40
+        anomalies.append(
+            f"High-frequency lossy codec cutoff detected ({hf_dropoff_db:.1f} dB drop above 16 kHz, SFM_highband={sfm_hb:.3f}) — "
+            "characteristic brickwall filter of MP3/AAC lossy re-encoding."
+        )
+        compression_warnings.append(f"MP3/AAC high-frequency cutoff ({hf_dropoff_db:.1f} dB drop >16 kHz)")
+    elif sfm_hb < 0.05:
         risk += 25
         anomalies.append(
             f"High-frequency band cutoff detected (SFM_highband={sfm_hb:.3f} < 0.05) — "
-            "characteristic hard cutoff consistent with MP3/AAC lossy re-encoding. "
-            "Original high-frequency content has been discarded and replaced with a noise floor."
+            "characteristic hard cutoff or narrowband synthesis."
         )
-        compression_warnings.append("MP3/AAC high-frequency cutoff detected (SFM_highband < 0.05)")
-    elif sfm_hb > 0.70:
-        risk += 20
+        compression_warnings.append("High-frequency spectral floor collapse (SFM_highband < 0.05)")
+    elif hf_dropoff_db is not None and hf_dropoff_db <= -5.0 and sfm_hb < 0.55:
+        risk += 18
         anomalies.append(
-            f"High-frequency noise smear detected (SFM_highband={sfm_hb:.3f} > 0.70) — "
-            "quantisation noise above the encoding cutoff frequency, consistent with "
-            "lossy re-compression (MP3/AAC) applied to a previously compressed source."
+            f"Suppressed upper-band energy ({hf_dropoff_db:.1f} dB drop, SFM_highband={sfm_hb:.3f}) — borderline lossy transcoding."
         )
-        compression_warnings.append("High-band quantisation noise (SFM_highband > 0.70)")
-    elif sfm_hb < 0.10:
-        risk += 12
-        anomalies.append(
-            f"Slightly suppressed high-frequency content (SFM_highband={sfm_hb:.3f}) — "
-            "borderline lossy compression artifact."
-        )
-    # ── end Phase 3 ───────────────────────────────────────────────────────────
+    # ── end Phase 5 wideband ──────────────────────────────────────────────────
 
     if file_size_kb > 10000:
         compression_warnings.append(f"Large file ({file_size_kb:.0f} KB) — may contain hidden data streams.")
@@ -630,9 +698,11 @@ def analyze_audio(filename: str, file_bytes: bytes) -> dict:
     # ── Engine C — Voice clone advanced ──────────────────────────
     try:
         vc = detect_voice_clone_advanced(samples, 16000)
-        # Fuse vc risk as secondary (weighted, does not fully override prosody risk)
-        fused_risk = min(98, max(5, int(round(risk * 0.7 + vc["voice_clone_risk"] * 0.3))))
-        # Append vocoder signals to anomalies for transparency
+        vc_risk = int(vc.get("voice_clone_risk", 5))
+        if vc_risk >= 45:
+            fused_risk = min(98, max(risk, int(round(risk * 0.45 + vc_risk * 0.55))))
+        else:
+            fused_risk = min(98, max(5, risk))
         for sig in vc.get("vocoder_signals", []):
             if "Natural" not in sig:
                 anomalies.append(sig)
@@ -685,4 +755,6 @@ def analyze_audio(filename: str, file_bytes: bytes) -> dict:
         "frequency_spectrum": frequency_spectrum,
         "waveform_envelope": waveform_envelope,
         "vocoder_signals": list(vc.get("vocoder_signals", [])),
+        "sfm_highband": round(float(sfm_hb), 3),
+        "hf_dropoff_db": hf_dropoff_db,
     }

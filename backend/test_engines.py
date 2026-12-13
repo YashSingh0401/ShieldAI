@@ -40,6 +40,55 @@ def test_url_suspicious_tld():
     assert result["risk_score"] >= 20
 
 
+def test_url_adult_xxx_tld_flagged():
+    result = analyze_url("fpo.xxx")
+    assert result["risk_score"] >= 35
+    assert result["levelClass"] in ("suspicious", "phishing")
+    assert any("Adult TLD" in f["text"] or ".xxx" in f["text"] for f in result["flags"])
+    assert "feed_coverage" in result["live_meta"]
+
+
+def test_url_bare_domain_https_to_http_fallback(monkeypatch):
+    from app import url_engine
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.delenv("PYTEST_RUNNING", raising=False)
+    monkeypatch.setattr(url_engine.socket, "getaddrinfo", lambda *a, **kw: [(2, 1, 6, "", ("93.184.216.34", 0))])
+
+    calls = []
+
+    class _FakeResp:
+        status_code = 200
+        history = []
+        headers = {"server": "nginx"}
+
+        class _Url:
+            scheme = "http"
+            host = "fpo.xxx"
+        url = _Url()
+
+    class _FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def get(self, target_url, **kw):
+            calls.append(target_url)
+            if target_url.startswith("https://"):
+                raise url_engine.httpx.ConnectError("TLS refused")
+            return _FakeResp()
+
+    monkeypatch.setattr(url_engine.httpx, "Client", _FakeClient)
+    probe = url_engine._probe_live_dns_and_http("fpo.xxx", "fpo.xxx")
+    assert calls == ["https://fpo.xxx", "http://fpo.xxx"]
+    assert probe["tls_available"] is False
+    assert any("No HTTPS Endpoint" in f["text"] for f in probe["live_flags"])
+
+
 def test_url_entropy_is_stable():
     assert calculate_shannon_entropy("a") == 0.0
     assert calculate_shannon_entropy("ab") == 1.0
@@ -198,6 +247,45 @@ def test_audio_frequency_spectrum_and_waveform_envelope():
     assert all(0.0 <= val <= 100.0 for val in envelope)
 
 
+def test_audio_sfm_highband_wideband_cutoff():
+    import wave
+    rng = np.random.default_rng(11)
+    sr = 44100
+    n = sr * 2
+    t = np.arange(n) / sr
+    natural = np.sin(2 * np.pi * 220 * t) + 0.08 * rng.normal(size=n)
+    # Real lossy codec lowpass at 11.5 kHz: 10.5..11.5 kHz retains energy, >11.5 kHz drops steeply
+    fft_n = np.fft.rfft(natural)
+    freqs = np.fft.rfftfreq(n, 1.0 / sr)
+    fft_n[freqs > 11500] *= 0.02
+    lossy = np.fft.irfft(fft_n, n=n)
+    assert audio_engine._sfm_highband(natural, sr=sr) > 0.7
+    assert audio_engine._sfm_highband(lossy, sr=sr) < 0.45
+
+    pcm = np.clip(lossy * 20000, -32767, 32767).astype("<i2")
+    wav_buf = io.BytesIO()
+    with wave.open(wav_buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+    probe = audio_engine._probe_wideband_highfreq(wav_buf.getvalue(), "wav", sr)
+    assert probe["hf_dropoff_db"] is not None and probe["hf_dropoff_db"] <= -15.0
+
+
+def test_audio_benchmark_samples_if_present():
+    from pathlib import Path
+    adir = Path(__file__).resolve().parent / "benchmark_data" / "audio"
+    if not adir.exists():
+        pytest.skip("benchmark_data/audio not present")
+    for p in sorted((adir / "clean").glob("*.wav")):
+        res = audio_engine.analyze_audio(p.name, p.read_bytes())
+        assert res["risk_score"] < 50, f"{p.name} false-positived with {res['risk_score']}"
+    for p in sorted((adir / "modified").glob("*.wav")):
+        res = audio_engine.analyze_audio(p.name, p.read_bytes())
+        assert res["risk_score"] >= 50, f"{p.name} missed with {res['risk_score']}"
+
+
 # ─── Video Engine (fallback path, no ffmpeg) ─────────────────────────────────
 
 def test_video_fallback_is_honest_when_ffmpeg_missing(monkeypatch):
@@ -325,3 +413,38 @@ def test_prnu_tiny_image_guard():
 
     assert result["prnu_risk"] == 5
     assert result["sensor_verdict"] == "UNDETERMINED"
+
+
+# ─── Video Phase 4: Re-Encode, Overlay Hotspots, AI Frame Tests ───────────────
+
+def test_video_masked_blockiness_excludes_clean_stripes():
+    stripes = np.zeros((160, 256), dtype=np.uint8)
+    for idx, val in enumerate([20, 80, 140, 210]):
+        stripes[:, idx * 64 : (idx + 1) * 64] = val
+    ratio, den = video_engine._masked_blockiness(stripes, block=16)
+    assert ratio <= 1.2
+    assert den < 0.08
+
+
+def test_video_spatial_overlay_hotspots_detects_pasted_checkerbox():
+    frame = np.full((240, 320, 3), 30, dtype=np.uint8)
+    for y in range(64, 128):
+        for x in range(96, 192):
+            frame[y, x] = 235 if ((x // 4 + y // 4) % 2) else 25
+    detected, hotspots, signals = video_engine._detect_spatial_overlay_hotspots([frame, frame])
+    assert detected is True
+    assert len(hotspots) >= 1
+    assert any("overlay" in s.lower() for s in signals)
+
+
+def test_video_benchmark_samples_if_present():
+    from pathlib import Path
+    vdir = Path(__file__).resolve().parent / "benchmark_data" / "video"
+    if not vdir.exists():
+        pytest.skip("benchmark_data/video not present")
+    for p in sorted((vdir / "clean").glob("*.mp4")):
+        res = video_engine.analyze_video(p.name, p.read_bytes())
+        assert res["risk_score"] < 40, f"{p.name} false-positived with {res['risk_score']}"
+    for p in sorted((vdir / "modified").glob("*.mp4")):
+        res = video_engine.analyze_video(p.name, p.read_bytes())
+        assert res["risk_score"] >= 50, f"{p.name} missed with {res['risk_score']}"

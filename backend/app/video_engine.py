@@ -18,6 +18,140 @@ def _check_ffmpeg():
     except Exception:
         return False
 
+def _masked_blockiness(gray: np.ndarray, block: int = 8) -> tuple[float, float]:
+    """
+    Compute macroblock boundary step ratio at `block` pixel intervals while masking out
+    high-contrast scene edges (|diff| >= 22) so flat graphic stripes don't skew the ratio.
+    Returns (ratio, interior_density).
+    """
+    try:
+        a = np.asarray(gray, dtype=np.float32)
+        h, w = a.shape
+        if h < block * 3 or w < block * 3:
+            return 1.0, 0.0
+        dh = np.abs(a[:, 1:] - a[:, :-1])
+        dv = np.abs(a[1:, :] - a[:-1, :])
+        mh = dh < 22.0
+        mv = dv < 22.0
+
+        bcols = np.arange(block, w - block, block)
+        int_c = np.setdiff1d(np.arange(1, w - 1), bcols)
+        brows = np.arange(block, h - block, block)
+        int_r = np.setdiff1d(np.arange(1, h - 1), brows)
+        if len(bcols) == 0 or len(int_c) == 0 or len(brows) == 0 or len(int_r) == 0:
+            return 1.0, 0.0
+
+        hd = float(dh[:, int_c][mh[:, int_c]].mean()) if np.any(mh[:, int_c]) else 0.0
+        vd = float(dv[int_r, :][mv[int_r, :]].mean()) if np.any(mv[int_r, :]) else 0.0
+        hn = float(dh[:, bcols - 1][mh[:, bcols - 1]].mean()) if np.any(mh[:, bcols - 1]) else 0.0
+        vn = float(dv[brows - 1, :][mv[brows - 1, :]].mean()) if np.any(mv[brows - 1, :]) else 0.0
+        den = (hd + vd) / 2.0
+        if den < 0.08:
+            return 1.0, round(den, 4)
+        ratio = (hn + vn) / (2.0 * max(1e-6, den))
+        return round(float(ratio), 4), round(float(den), 4)
+    except Exception:
+        return 1.0, 0.0
+
+
+def _detect_spatial_overlay_hotspots(native_frames: list) -> tuple[bool, list, list]:
+    """
+    Detect localized pasted overlays / face-swap rectangles across representative native frames.
+    Returns (overlay_detected, hotspots, signals).
+    """
+    if not native_frames:
+        return False, [], []
+
+    hotspots = []
+    signals = []
+    overlay_detected = False
+
+    # Check extreme localized spatial Laplacian density contrast (catches sharp overlays/boxes on flat or clean backgrounds)
+    peak_tiles = []
+    for frame in native_frames[:5]:
+        arr = np.asarray(frame, dtype=np.float32)
+        if arr.ndim == 3:
+            g = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+        else:
+            g = arr
+        h, w = g.shape
+        if h < 64 or w < 64:
+            continue
+        lap = np.abs(
+            -4.0 * g[1:-1, 1:-1]
+            + g[:-2, 1:-1]
+            + g[2:, 1:-1]
+            + g[1:-1, :-2]
+            + g[1:-1, 2:]
+        )
+        tile = 32
+        t_records = []
+        for y in range(0, lap.shape[0] - tile + 1, tile):
+            for x in range(0, lap.shape[1] - tile + 1, tile):
+                val = float(np.mean(lap[y : y + tile, x : x + tile]))
+                t_records.append({"x": x, "y": y, "w": tile, "h": tile, "val": val})
+        if not t_records:
+            continue
+        vals = np.array([t["val"] for t in t_records])
+        t_med = float(np.median(vals))
+        t_max = float(np.max(vals))
+        hi = [t for t in t_records if t["val"] >= max(50.0, t_med * 8.0)]
+        hi_share = len(hi) / len(t_records)
+        if t_max >= 72.0 and t_med <= 3.5 and hi_share <= 0.45:
+            overlay_detected = True
+            for t in sorted(hi, key=lambda r: r["val"], reverse=True)[:4]:
+                peak_tiles.append({
+                    "x": round(t["x"] / w, 4),
+                    "y": round(t["y"] / h, 4),
+                    "w": round(t["w"] / w, 4),
+                    "h": round(t["h"] / h, 4),
+                    "ratio": round(t["val"] / max(1.0, t_med), 1),
+                    "kind": "spatial_overlay",
+                })
+            if peak_tiles:
+                hotspots = peak_tiles[:4]
+                signals.append(
+                    f"Localized spatial overlay signature ({len(hi)} high-texture tile(s), peak {t_max:.1f} vs background {t_med:.2f})."
+                )
+            break
+
+    # Secondary check on real textured scenes: tiled ELA + noise discrepancy across >=2 sampled frames
+    if not overlay_detected and len(native_frames) >= 2:
+        from .cv_engine import _analyze_tiled_regions
+
+        consistent_hits = 0
+        sample_hot = []
+        for frame in native_frames[:4]:
+            img = Image.fromarray(frame).convert("RGB")
+            g_arr = np.asarray(img.convert("L"), dtype=np.float32)
+            # Only apply textured noise-mismatch check when background has natural camera texture
+            lap = np.abs(
+                -4.0 * g_arr[1:-1, 1:-1]
+                + g_arr[:-2, 1:-1]
+                + g_arr[2:, 1:-1]
+                + g_arr[1:-1, :-2]
+                + g_arr[1:-1, 2:]
+            )
+            if float(np.median(lap)) < 1.8:
+                continue
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=90)
+            buf.seek(0)
+            ela_arr = np.array(ImageChops.difference(img, Image.open(buf)).convert("L"))
+            hs, _, er = _analyze_tiled_regions(ela_arr, img.convert("L"))
+            if er >= 40 and hs:
+                consistent_hits += 1
+                sample_hot = hs
+        if consistent_hits >= 2 and sample_hot:
+            overlay_detected = True
+            hotspots = sample_hot[:4]
+            signals.append(
+                f"Persistent spatial composite anomaly across {consistent_hits} sampled frames."
+            )
+
+    return overlay_detected, hotspots, signals
+
+
 def temporal_coherence_score(frames: list) -> dict:
     """
     Engine F — Temporal Coherence / Deepfake Video Analyzer.
@@ -313,12 +447,19 @@ def analyze_video(filename: str, file_bytes: bytes) -> dict:
 
             frame_means = []
             frames_sample = []  # downscaled 480p for temporal coherence
+            native_frames = []
+            native_sample_idxs = set(
+                [int(round(k * max(0, len(indices) - 1) / 4.0)) for k in range(min(5, len(indices)))]
+            )
             for i, idx in enumerate(indices):
                 try:
                     frame = reader.get_data(min(idx, num_frames - 1) if num_frames > 0 else 0)
                     img = Image.fromarray(frame)
                     if img.mode != 'RGB':
                         img = img.convert('RGB')
+
+                    if i in native_sample_idxs:
+                        native_frames.append(np.array(img))
 
                     # Keep downscaled copy for temporal analysis (longest side 480, per decision)
                     try:
@@ -422,31 +563,86 @@ def analyze_video(filename: str, file_bytes: bytes) -> dict:
     else:
         temporal = {"temporal_risk": 5, "frame_ssim_drops": [], "jitter_score": 0.0, "luma_variance": 0.0, "temporal_signals": ["Temporal analysis unavailable — frame decoding failed."]}
 
-    # 2. Evidence-based classification for localized tampering.
-    # Only real frame analysis results are used, never filename heuristics.
+    # 2. Evidence-based classification for localized tampering, uniform re-encoding,
+    #    localized spatial overlays, and synthetic AI frames.
     timeline_danger_count = sum(1 for item in timeline if item["status"] == "danger")
 
-    # ── Uniform re-encode detection (Phase 2 improvement) ───────────────────
-    # Old code only noted low variance as a "documented limitation".
-    # New: pull mean_frame_blockiness from temporal result and boost risk score
-    # when both conditions hold (elevated mean + low variance).
+    _native_frames = locals().get("native_frames", [])
+    native_blk8_list, native_blk16_list, native_den16_list = [], [], []
+    for nf in _native_frames:
+        arr = np.asarray(nf, dtype=np.float32)
+        g = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2] if arr.ndim == 3 else arr
+        r8, _ = _masked_blockiness(g, 8)
+        r16, d16 = _masked_blockiness(g, 16)
+        native_blk8_list.append(r8)
+        native_blk16_list.append(r16)
+        native_den16_list.append(d16)
+
+    native_blk8 = round(float(np.mean(native_blk8_list)), 3) if native_blk8_list else 1.0
+    native_blk16 = round(float(np.mean(native_blk16_list)), 3) if native_blk16_list else 1.0
+    native_den16 = round(float(np.mean(native_den16_list)), 4) if native_den16_list else 0.0
+
     uniform_reencode_suspect = False
     bvar = temporal.get("blockiness_variance", 0) if isinstance(temporal, dict) else 0
     bmean = temporal.get("mean_frame_blockiness", 1.0) if isinstance(temporal, dict) else 1.0
-    if has_real_analysis and bmean > 1.8 and bvar < 0.12:
+    if has_real_analysis and native_den16 >= 0.08 and native_blk16 >= 1.75 and native_blk16 > native_blk8:
         uniform_reencode_suspect = True
         anomalies.append(
-            f"Uniform re-encoding detected (mean frame blockiness {bmean:.2f}, variance {bvar:.3f}) — "
-            "elevated DCT boundary energy consistent across all frames indicates re-compression "
-            "after initial recording. This is a known post-production forgery pattern."
+            f"Uniform re-encoding detected (native 16×16 macroblock ratio {native_blk16:.2f}, 8×8 ratio {native_blk8:.2f}, block variance {bvar:.3f}) — "
+            "elevated macroblock boundary energy across frames indicates secondary re-compression."
         )
     elif has_real_analysis and bvar < 0.02:
-        # Old conservative fallback: still surface but don't boost risk
         anomalies.append(
             "Very low inter-frame blockiness variance — potential uniform re-encode "
-            "(ELA is relative to video's own baseline; absolute blockiness within normal range)."
+            "(ELA is relative to video's own baseline; macroblock boundary step within normal range)."
         )
-    # ─────────────────────────────────────────────────────────────────────────
+
+    if isinstance(temporal, dict):
+        temporal["native_blockiness_8"] = native_blk8
+        temporal["native_blockiness_16"] = native_blk16
+        temporal["uniform_reencode"] = uniform_reencode_suspect
+
+    # Spatial overlay / pasted patch check across representative native frames
+    overlay_detected, frame_hotspots, overlay_signals = (
+        _detect_spatial_overlay_hotspots(_native_frames) if has_real_analysis else (False, [], [])
+    )
+    if overlay_detected:
+        anomalies.extend(overlay_signals)
+
+    # AI-generated video frame sampling (first, middle, last quarter frames)
+    ai_analysis = None
+    if has_real_analysis and _native_frames:
+        from .ai_detector import detect_ai_generation_detailed
+
+        probe_indices = sorted({0, len(_native_frames) // 2, len(_native_frames) - 1})
+        ai_probs = []
+        ai_indicators_all = []
+        ai_model_name = "Spectral-Sensor Forensics (CPU)"
+        for pi in probe_indices:
+            try:
+                pimg = Image.fromarray(_native_frames[pi]).convert("RGB")
+                pbuf = io.BytesIO()
+                pimg.save(pbuf, format="JPEG", quality=92)
+                ares = detect_ai_generation_detailed(pbuf.getvalue(), filename, {})
+                ai_probs.append(float(ares["probability"]))
+                ai_model_name = ares.get("model", ai_model_name)
+                for ind in ares.get("indicators", []):
+                    if ind not in ai_indicators_all:
+                        ai_indicators_all.append(ind)
+            except Exception:
+                continue
+
+        if ai_probs:
+            mean_ai_prob = int(round(float(np.mean(ai_probs))))
+            max_ai_prob = int(round(float(np.max(ai_probs))))
+            is_ai_video = (mean_ai_prob >= 58) or (max_ai_prob >= 68 and len([p for p in ai_probs if p >= 58]) >= 2)
+            ai_analysis = {
+                "is_ai_generated": is_ai_video,
+                "ai_probability": mean_ai_prob,
+                "max_frame_probability": max_ai_prob,
+                "model": ai_model_name,
+                "indicators": ai_indicators_all[:5],
+            }
 
     if has_real_analysis and timeline_danger_count >= 3:
         risk_score = min(95, 55 + timeline_danger_count * 4)
@@ -467,21 +663,38 @@ def analyze_video(filename: str, file_bytes: bytes) -> dict:
         risk_level = "Authentic Stream"
         is_clean = True
 
-    # Fuse temporal risk as weighted secondary (keep ELA primary, add temporal evidence)
+    if has_real_analysis and uniform_reencode_suspect:
+        risk_score = max(risk_score, 62)
+        is_clean = False
+        if risk_level == "Authentic Stream":
+            risk_level = "Uniform Re-Encode Signature"
+
+    if has_real_analysis and overlay_detected:
+        risk_score = max(risk_score, 66)
+        is_clean = False
+        if risk_level == "Authentic Stream":
+            risk_level = "Localized Overlay / Spatial Splice Detected"
+
+    if has_real_analysis and ai_analysis and ai_analysis["is_ai_generated"]:
+        risk_score = max(risk_score, min(94, int(round(ai_analysis["ai_probability"] * 0.88))))
+        is_clean = False
+        if ai_analysis["indicators"] and ai_analysis["indicators"][0] not in anomalies:
+            anomalies.append(ai_analysis["indicators"][0])
+        if risk_level == "Authentic Stream":
+            risk_level = "AI-Generated / Synthetic Video Suspected"
+
+    # Fuse temporal risk as weighted secondary (keep ELA/spatial primary, add temporal evidence)
     try:
         _tr = int(temporal.get("temporal_risk", 5)) if isinstance(temporal, dict) else 5
-        # Only boost if temporal signals indicate deepfake-like artifacts
         if _tr > 40:
-            # weighted: 30% of temporal
             risk_score = min(95, max(risk_score, int(risk_score * 0.7 + _tr * 0.3)))
-            # propagate deepfake signals into anomalies if high risk
             if _tr >= 50:
                 for sig in temporal.get("temporal_signals", []):
                     if "SSIM" in sig or "jitter" in sig.lower() or "flicker" in sig.lower():
                         if sig not in anomalies:
                             anomalies.append(sig)
                 is_clean = False
-                if "Deepfake" not in risk_level and "Elevated" not in risk_level:
+                if risk_score >= 40 and "Deepfake" not in risk_level and "Elevated" not in risk_level and "Overlay" not in risk_level and "AI-Generated" not in risk_level and "Re-Encode" not in risk_level:
                     risk_level = "Deepfake Suspect (Temporal Coherence)"
     except Exception:
         pass
@@ -516,6 +729,8 @@ def analyze_video(filename: str, file_bytes: bytes) -> dict:
         "metadata": metadata,
         "timeline": timeline,
         "anomalies": anomalies,
+        "frame_hotspots": frame_hotspots,
+        "ai_analysis": ai_analysis,
         "temporal_coherence": temporal,
         "c2pa": c2pa,
     }

@@ -482,6 +482,7 @@ export default function Landing({ user, isGuest = false, onEnterGuest }) {
         riskScore: Math.round(data.risk_score),
         levelClass: data.levelClass,
         flags: Array.isArray(data.flags) ? data.flags : [],
+        coverage: data.coverage || null,
       });
       setScanState('success');
     } catch (err) {
@@ -812,6 +813,11 @@ export default function Landing({ user, isGuest = false, onEnterGuest }) {
                         <li key={idx}>{flag.text || String(flag)}</li>
                       ))}
                     </ul>
+                  )}
+                  {scanResult.coverage?.is_partial && (
+                    <p className="result-coverage-note">
+                      <strong>Partial coverage:</strong> {scanResult.coverage.summary}
+                    </p>
                   )}
                   <div className="result-footer-row">
                     <span className="result-disclaimer">
@@ -1202,10 +1208,10 @@ export default function Landing({ user, isGuest = false, onEnterGuest }) {
             <summary>Methods &amp; benchmark context</summary>
             <div className="methodology-body">
               <p>
-                ShieldAI combines lexical/CT-log URL checks, Error Level Analysis (ELA), PRNU/C2PA inspection, frame-level temporal coherence, and DSP acoustic prosody heuristics.
+                ShieldAI combines lexical/CT-log URL checks and threat-feed reporting, tiled Error Level Analysis (ELA) and PRNU/C2PA/CLIP inspection, video macroblock/overlay/temporal checks, and wideband DSP acoustic prosody analysis.
               </p>
               <p>
-                <strong>Benchmark context:</strong> In internal tests against procedurally generated synthetic datasets (at threshold 40), the Image ELA and URL lexical sets achieved 1.00 precision, while Video and Audio detected specific subsets (0.33 recall on synthetic samples). These figures are calibration checks on synthetic test cases, not proof of real-world accuracy.
+                <strong>Benchmark context:</strong> Against the labeled synthetic datasets in <code>BENCHMARKS.md</code> (70 test cases across Image, Video, Audio, and URL suites), all four engines achieved 1.00 calibration F1 at their operating thresholds (40–50). These figures are regression calibration checks on synthetic generators, not proof of real-world accuracy.
               </p>
             </div>
           </details>

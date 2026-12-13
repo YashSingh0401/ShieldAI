@@ -795,19 +795,34 @@ async def verify_url(request: Request, url: str, db: Session = Depends(get_db), 
     try:
         result["threat_intel"] = intel
         for sig in intel.get("intel_signals", []):
-            # intel signals are info/warning by nature — add as info unless critical
             if "ACTIVE threat" in sig or "BLOCK" in sig:
                 result.setdefault("flags", []).append({"type": "danger", "text": sig})
-            elif "Unavailable" in sig or "skipped" in sig:
+            elif "unavailable" in sig.lower() or "skipped" in sig.lower():
                 result.setdefault("flags", []).append({"type": "info", "text": sig})
             else:
                 result.setdefault("flags", []).append({"type": "info", "text": sig})
         # Score boosts for confirmed positives only
         if intel.get("cert_recent"):
-            result["risk_score"] = min(98, int(result.get("risk_score",0)) + 25)
+            result["risk_score"] = min(98, int(result.get("risk_score", 0)) + 25)
         urlhaus = intel.get("urlhaus") or {}
-        if isinstance(urlhaus, dict) and urlhaus.get("status") == "listed" and urlhaus.get("count",0) > 0:
-            result["risk_score"] = min(98, int(result.get("risk_score",0)) + 40)
+        if isinstance(urlhaus, dict) and urlhaus.get("status") == "listed" and urlhaus.get("count", 0) > 0:
+            result["risk_score"] = min(98, int(result.get("risk_score", 0)) + 40)
+
+        # Build honest threat-feed coverage summary for UI
+        live_cov = (result.get("live_meta") or {}).get("feed_coverage") or {}
+        checked = list(dict.fromkeys(["lexical", *(live_cov.get("checked") or []), *(intel.get("checked_feeds") or [])]))
+        unavailable = list(dict.fromkeys([*(live_cov.get("unavailable") or []), *(intel.get("unavailable_feeds") or [])]))
+        is_partial = len(unavailable) > 0
+        result["coverage"] = {
+            "checked": checked,
+            "unavailable": unavailable,
+            "is_partial": is_partial,
+            "summary": (
+                f"Lexical & local checks completed; {len(unavailable)} external reputation feed(s) unavailable/unconfigured ({', '.join(unavailable)})."
+                if is_partial
+                else "All configured external reputation feeds checked."
+            ),
+        }
     except Exception:
         pass
 

@@ -98,6 +98,8 @@ class AudioVerifyResponse(BaseModel):
     frequency_spectrum: Optional[list[float]] = None
     waveform_envelope: Optional[list[float]] = None
     vocoder_signals: Optional[list[str]] = None
+    sfm_highband: Optional[float] = None
+    hf_dropoff_db: Optional[float] = None
     scan_id: Optional[int] = None
 
 

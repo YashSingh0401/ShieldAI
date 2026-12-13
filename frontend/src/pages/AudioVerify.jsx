@@ -129,6 +129,9 @@ export default function AudioVerify({ user, onVerify }) {
   if (result && result.vocoder_architecture && !isUnavailable) {
     extraChips.push(result.vocoder_architecture);
   }
+  if (result && !isUnavailable && typeof result.hf_dropoff_db === 'number' && result.hf_dropoff_db <= -8.5) {
+    extraChips.push(`Lossy cutoff: ${result.hf_dropoff_db} dB >16 kHz`);
+  }
 
   return (
     <div className="scanner-page audio-verify-container">
@@ -331,6 +334,18 @@ export default function AudioVerify({ user, onVerify }) {
                             <div className="meta-row">
                               <span className="meta-key">HF 6–8 kHz ratio</span>
                               <span className="meta-value">{result.subband_highfreq_ratio ?? '—'}</span>
+                            </div>
+                            <div className="meta-row">
+                              <span className="meta-key">Voice clone indicator</span>
+                              <span className="meta-value">
+                                {typeof result.voice_clone_risk === 'number' ? `${result.voice_clone_risk}/100` : '—'}
+                              </span>
+                            </div>
+                            <div className="meta-row">
+                              <span className="meta-key">High-band SFM / Drop</span>
+                              <span className="meta-value">
+                                {result.sfm_highband ?? '—'} / {result.hf_dropoff_db != null ? `${result.hf_dropoff_db} dB` : '—'}
+                              </span>
                             </div>
                           </>
                         )}

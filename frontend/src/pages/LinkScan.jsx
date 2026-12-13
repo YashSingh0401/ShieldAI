@@ -379,6 +379,12 @@ export default function LinkScan({ onScan }) {
                     </span>
                   </div>
 
+                  {result.coverage?.is_partial && (
+                    <div className="url-coverage-notice" role="note">
+                      <strong>Partial threat-feed coverage:</strong> {result.coverage.summary}
+                    </div>
+                  )}
+
                   <div className="link-key-checks-grid">
                     <div className="key-check-tile">
                       <span className="tile-k">Domain</span>
@@ -403,6 +409,10 @@ export default function LinkScan({ onScan }) {
                       <strong className="tile-v">
                         {result.threat_intel?.urlhaus?.status === 'listed'
                           ? `${result.threat_intel.urlhaus.count ?? 0} hits`
+                          : result.threat_intel?.urlhaus?.status === 'auth_required'
+                          ? 'Auth key needed'
+                          : result.threat_intel?.urlhaus?.status === 'skipped'
+                          ? 'Offline test skip'
                           : result.threat_intel?.urlhaus?.status || 'Not checked'}
                       </strong>
                     </div>
@@ -411,7 +421,13 @@ export default function LinkScan({ onScan }) {
                   <details className="tech-details-disclosure">
                     <summary>Technical details</summary>
                     <div className="tech-details-body">
-                      <div className="link-key-checks-grid">
+                      {result.coverage?.is_partial && (
+                    <div className="url-coverage-notice" role="note">
+                      <strong>Partial threat-feed coverage:</strong> {result.coverage.summary}
+                    </div>
+                  )}
+
+                  <div className="link-key-checks-grid">
                         <div className="key-check-tile">
                           <span className="tile-k">PhishTank</span>
                           <strong className="tile-v">{result.threat_intel?.phishtank || 'Unknown'}</strong>

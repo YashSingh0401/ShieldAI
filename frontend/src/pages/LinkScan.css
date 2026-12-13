@@ -184,6 +184,17 @@
   font-size: 0.8rem;
 }
 
+.url-coverage-notice {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: rgba(245, 158, 11, 0.1);
+  border: 1px solid rgba(245, 158, 11, 0.3);
+  color: #fde68a;
+  font-size: 0.82rem;
+  line-height: 1.45;
+  text-align: left;
+}
+
 .tech-subhead {
   font-size: 0.825rem;
   font-weight: 700;

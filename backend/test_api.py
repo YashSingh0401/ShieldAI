@@ -34,6 +34,50 @@ def test_verify_url_requires_no_auth(client, fake_url_analysis):
     assert body["risk_score"] >= 70
 
 
+def test_verify_url_fpo_xxx_flagged_and_reports_coverage(client):
+    res = client.get("/verify/url", params={"url": "fpo.xxx"})
+    assert res.status_code == 200
+    body = res.json()
+    assert body["is_clean"] is False
+    assert body["risk_score"] >= 35
+    assert body["levelClass"] in ("suspicious", "phishing")
+    assert isinstance(body.get("coverage"), dict)
+    assert body["coverage"]["is_partial"] is True
+    assert len(body["coverage"]["unavailable"]) >= 1
+
+
+def test_urlhaus_401_marked_auth_required(monkeypatch):
+    import asyncio
+    from app import url_engine
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.delenv("PYTEST_RUNNING", raising=False)
+
+    class _FakeResp:
+        def __init__(self, status_code):
+            self.status_code = status_code
+
+    class _FakeAsyncClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def get(self, *a, **kw):
+            return _FakeResp(404)
+
+        async def post(self, *a, **kw):
+            return _FakeResp(401)
+
+    monkeypatch.setattr(url_engine.httpx, "AsyncClient", _FakeAsyncClient)
+    intel = asyncio.run(url_engine.ct_log_threat_intel("example.com"))
+    assert intel["urlhaus"]["status"] == "auth_required"
+    assert "urlhaus" in intel["unavailable_feeds"]
+
+
 def test_verify_url_requires_query_param(client):
     res = client.get("/verify/url")
     assert res.status_code == 422

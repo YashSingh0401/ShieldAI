@@ -71,24 +71,55 @@ def _probe_live_dns_and_http(url: str, domain: str) -> dict:
         # Domain failed DNS lookup
         probe_result["resolved"] = False
 
-    # 2. Live HTTP/HTTPS Connectivity Probe
+    # 2. Live HTTP/HTTPS Connectivity Probe (bare-domain HTTPS -> HTTP fallback + cross-domain redirect check)
+    probe_result["tls_available"] = None
     if probe_result["resolved"] and not probe_result["is_private"]:
-        target_url = url if url.startswith(('http://', 'https://')) else f"https://{domain}"
-        try:
-            with httpx.Client(timeout=3.0, follow_redirects=True, verify=False) as client:
-                resp = client.get(target_url)
-                probe_result["http_status"] = resp.status_code
-                probe_result["redirect_count"] = len(resp.history)
-                probe_result["server"] = resp.headers.get("server")
+        has_scheme = url.lower().startswith(('http://', 'https://'))
+        candidates = [url] if has_scheme else [f"https://{domain}", f"http://{domain}"]
+        for idx, target_url in enumerate(candidates):
+            try:
+                with httpx.Client(timeout=3.0, follow_redirects=True, verify=True) as client:
+                    resp = client.get(target_url, headers={"User-Agent": "shieldAI-auditor/1.0"})
+                    probe_result["http_status"] = resp.status_code
+                    probe_result["redirect_count"] = len(resp.history)
+                    probe_result["server"] = resp.headers.get("server")
+                    final_host = (resp.url.host or "").lower()
+                    if final_host.startswith("www."):
+                        final_host = final_host[4:]
+                    probe_result["tls_available"] = str(resp.url.scheme).lower() == "https"
 
-                if len(resp.history) >= 3:
-                    probe_result["live_flags"].append({
-                        "type": "warning",
-                        "text": f"Multiple Redirect Chain: URL traverses {len(resp.history)} redirects before reaching destination.",
-                        "score_impact": 20
-                    })
-        except Exception:
-            pass
+                    if not probe_result["tls_available"] and target_url.startswith("https://"):
+                        probe_result["live_flags"].append({
+                            "type": "warning",
+                            "text": "TLS Downgrade: HTTPS endpoint redirected to unencrypted HTTP.",
+                            "score_impact": 20,
+                        })
+                    elif idx > 0 and target_url.startswith("http://"):
+                        probe_result["live_flags"].append({
+                            "type": "warning",
+                            "text": "No HTTPS Endpoint: Domain refused HTTPS and fell back to unencrypted HTTP.",
+                            "score_impact": 20,
+                        })
+
+                    if final_host and domain and final_host != domain and not final_host.endswith("." + domain):
+                        probe_result["live_flags"].append({
+                            "type": "warning",
+                            "text": f"Cross-Domain Redirect: Destination forwards to external host '{final_host}'.",
+                            "score_impact": 15,
+                        })
+
+                    if len(resp.history) >= 3:
+                        probe_result["live_flags"].append({
+                            "type": "warning",
+                            "text": f"Multiple Redirect Chain: URL traverses {len(resp.history)} redirects before reaching destination.",
+                            "score_impact": 20,
+                        })
+                    break
+            except Exception:
+                if idx == 0 and not has_scheme:
+                    continue
+        if probe_result["tls_available"] is None and not has_scheme:
+            probe_result["tls_available"] = False
 
     return probe_result
 
@@ -141,17 +172,40 @@ _HOMOGLYPH_MAP = {
     "Α": "A", "Ε": "E", "Ο": "O", "Ρ": "P", "С": "C", "Т": "T", "Н": "H", "М": "M", "К": "K",
 }
 
-_BAD_TLDS_PHISH = {".tk",".ml",".cf",".gq",".xyz",".top",".club",".info",".online",".buzz",".work",".cc",".apk",".zip",".mov"}
+_ADULT_UNSAFE_TLDS = {".xxx", ".porn", ".adult", ".sex", ".sexy", ".cam"}
 
-_BRAND_LIST = [
-    "paypal","google","amazon","apple","microsoft","netflix","facebook","instagram",
-    "binance","coinbase","paytm","sbi","hdfc","icici","bank","fedex","chase","wells fargo",
-    "hsbc","barclays","santander","metamask","tron","ledger","whatsapp","telegram",
-    "linkedin","twitter","spotify","youtube","adobe","dropbox","icloud","outlook",
-    "office365","docusign","ups","dhl","steam","epic","roblox","discord","github",
-    "gitlab","bitbucket","stripe","payoneer","wise","revolut","coinbase","kraken",
-    "bybit","okx","tether","ethereum","polygon","solana","airbnb","booking",
-]
+_BAD_TLDS_PHISH = {
+    ".tk", ".ml", ".cf", ".gq", ".xyz", ".top", ".club", ".info", ".online",
+    ".buzz", ".work", ".cc", ".apk", ".zip", ".mov", ".icu", ".cfd", ".sbs",
+    ".bid", ".click", ".loan", ".win", ".vip", ".rest",
+}
+
+
+def _check_safe_browsing(url: str) -> dict:
+    """Optional Google Safe Browsing v4 lookup when GOOGLE_SAFE_BROWSING_KEY is configured."""
+    api_key = os.getenv("GOOGLE_SAFE_BROWSING_KEY", "").strip()
+    if not api_key or os.getenv("PYTEST_CURRENT_TEST") or os.getenv("PYTEST_RUNNING"):
+        return {"status": "unconfigured", "matches": []}
+    try:
+        endpoint = f"https://safebrowsing.googleapis.com/v4/threatMatches:find?key={api_key}"
+        payload = {
+            "client": {"clientId": "shieldai", "clientVersion": "3.1.0"},
+            "threatInfo": {
+                "threatTypes": ["MALWARE", "SOCIAL_ENGINEERING", "UNWANTED_SOFTWARE", "POTENTIALLY_HARMFUL_APPLICATION"],
+                "platformTypes": ["ANY_PLATFORM"],
+                "threatEntryTypes": ["URL"],
+                "threatEntries": [{"url": url if url.startswith(("http://", "https://")) else f"https://{url}"}],
+            },
+        }
+        with httpx.Client(timeout=4.0) as client:
+            resp = client.post(endpoint, json=payload)
+            if resp.status_code == 200:
+                matches = resp.json().get("matches", [])
+                return {"status": "listed" if matches else "clean", "matches": matches}
+            return {"status": f"http_{resp.status_code}", "matches": []}
+    except Exception as e:
+        logger.warning(f"Safe Browsing check failed: {e}")
+        return {"status": "error", "matches": []}
 
 def semantic_phish_score(url: str, domain: str = None) -> dict:
     """
@@ -284,10 +338,13 @@ def semantic_phish_score(url: str, domain: str = None) -> dict:
                 phish_score += 15
                 phish_signals.append(f"Low-cost TLD '{tld}' — common phishing registration.")
 
-        # Also generic bad TLD boost for non-brand (if not already flagged)
+        # Also generic bad / adult TLD boost for non-brand (if not already flagged)
         if not brand_hit:
             tld = "." + raw_domain.rsplit(".", 1)[-1] if "." in raw_domain else ""
-            if tld in _BAD_TLDS_PHISH:
+            if tld in _ADULT_UNSAFE_TLDS:
+                phish_score += 20
+                phish_signals.append(f"Adult/explicit TLD '{tld}' carries elevated malvertising and redirect risk.")
+            elif tld in _BAD_TLDS_PHISH:
                 phish_score += 15
                 phish_signals.append(f"Suspicious low-cost TLD '{tld}' — frequent in phishing campaigns.")
 
@@ -338,6 +395,8 @@ async def ct_log_threat_intel(domain: str) -> dict:
             "urlhaus": {"status": "skipped", "count": 0},
             "phishtank": "unknown",
             "intel_signals": ["Threat intel skipped in test environment (no external network)."],
+            "checked_feeds": [],
+            "unavailable_feeds": ["crt.sh", "urlhaus", "phishtank"],
         }
 
     async def _crt_sh():
@@ -348,13 +407,11 @@ async def ct_log_threat_intel(domain: str) -> dict:
                     try:
                         data = r.json()
                         if isinstance(data, list) and data:
-                            # find earliest entry_date
                             from datetime import datetime, timezone
                             dates = []
                             for entry in data[:20]:
                                 ed = entry.get("entry_timestamp") or entry.get("not_before") or ""
                                 try:
-                                    # crt.sh format: "2023-01-05T12:34:56.123"
                                     dt = datetime.fromisoformat(ed.replace("Z","").split(".")[0])
                                     if dt.tzinfo is None:
                                         dt = dt.replace(tzinfo=timezone.utc)
@@ -374,33 +431,37 @@ async def ct_log_threat_intel(domain: str) -> dict:
 
     async def _urlhaus():
         try:
+            headers = {"User-Agent": "shieldAI-auditor/1.0"}
+            uh_key = os.getenv("URLHAUS_AUTH_KEY", "").strip()
+            if uh_key:
+                headers["Auth-Key"] = uh_key
             async with httpx.AsyncClient(timeout=4.0) as client:
-                r = await client.post("https://urlhaus-api.abuse.ch/v1/host/", data={"host": domain}, headers={"User-Agent": "shieldAI-auditor/1.0"})
+                r = await client.post("https://urlhaus-api.abuse.ch/v1/host/", data={"host": domain}, headers=headers)
                 if r.status_code == 200:
                     j = r.json()
-                    # urlhaus returns query_status: "ok" | "no_results" | "invalid_host"
                     if j.get("query_status") == "ok":
                         return {"status": "listed", "count": j.get("url_count", j.get("urls", 0) if isinstance(j.get("urls"), int) else len(j.get("urls", []))), "raw": j}
                     elif j.get("query_status") == "no_results":
                         return {"status": "clean", "count": 0, "raw": j}
                     else:
-                        return {"status": j.get("query_status","unknown"), "count": 0, "raw": j}
+                        return {"status": j.get("query_status", "unknown"), "count": 0, "raw": j}
+                if r.status_code == 401:
+                    return {"status": "auth_required", "count": 0, "error": "URLhaus Auth-Key required"}
                 return {"status": f"http_{r.status_code}", "count": 0}
         except Exception as e:
             return {"status": "error", "error": str(e), "count": 0}
 
     async def _phishtank():
-        # PhishTank checkurl requires POST with url and optional app_key; we do best-effort without key and treat errors as unknown
-        # Endpoint: https://checkurl.phishtank.com/checkurl/ — needs phishtank key for abuse; we fallback to warning-only
         try:
-            # No key -> skip heavy call, return unknown with info signal to avoid false blocking
-            return {"status": "unknown", "in_database": False, "note": "PhishTank check skipped (no API key configured)."}
+            return {"status": "unconfigured", "in_database": False, "note": "PhishTank check skipped (no API key configured)."}
         except Exception as e:
             return {"status": "error", "error": str(e)}
 
+    checked_feeds = []
+    unavailable_feeds = []
+
     try:
         crt_res, urlhaus_res, pt_res = await asyncio.gather(_crt_sh(), _urlhaus(), _phishtank(), return_exceptions=True)
-        # Normalize exceptions
         if isinstance(crt_res, Exception):
             crt_res = {"age_days": None, "error": str(crt_res)}
         if isinstance(urlhaus_res, Exception):
@@ -408,11 +469,10 @@ async def ct_log_threat_intel(domain: str) -> dict:
         if isinstance(pt_res, Exception):
             pt_res = {"status": "error", "error": str(pt_res)}
 
-        # Process crt.sh
         if crt_res and crt_res.get("age_days") is not None:
+            checked_feeds.append("crt.sh")
             cert_age_days = int(crt_res["age_days"])
             if cert_age_days < 7:
-                # Check if domain is CDN/known good to avoid false positive — simple allowlist
                 cdn_allow = any(x in domain for x in ["cloudflare","akamai","amazonaws","googleusercontent","azure"])
                 if not cdn_allow:
                     cert_recent = True
@@ -422,42 +482,51 @@ async def ct_log_threat_intel(domain: str) -> dict:
             else:
                 intel_signals.append(f"CT log: certificate age {cert_age_days} days — established issuance history.")
         else:
+            unavailable_feeds.append("crt.sh")
             err = (crt_res or {}).get("error") or f"HTTP {crt_res.get('status')}" if crt_res and crt_res.get("status") else "no data"
             intel_signals.append(f"CT log lookup unavailable ({err}) — warning only, no score penalty.")
 
-        # Process URLhaus
         urlhaus_data = urlhaus_res
-        if urlhaus_res.get("status") == "listed" and urlhaus_res.get("count",0) > 0:
+        if urlhaus_res.get("status") == "listed" and urlhaus_res.get("count", 0) > 0:
+            checked_feeds.append("urlhaus")
             intel_signals.append(f"URLhaus threat intel: domain listed with {urlhaus_res['count']} malicious URLs online — ACTIVE threat.")
         elif urlhaus_res.get("status") == "clean":
+            checked_feeds.append("urlhaus")
             intel_signals.append("URLhaus: domain not listed — no known malicious URLs.")
+        elif urlhaus_res.get("status") == "auth_required":
+            unavailable_feeds.append("urlhaus")
+            intel_signals.append("URLhaus threat feed unavailable (API Auth-Key required; returning heuristic + offline checks only).")
         else:
-            intel_signals.append(f"URLhaus lookup: {urlhaus_res.get('status')} ({urlhaus_res.get('error','no data')}) — warning only.")
+            unavailable_feeds.append("urlhaus")
+            intel_signals.append(f"URLhaus lookup unavailable: {urlhaus_res.get('status')} ({urlhaus_res.get('error','no data')}).")
 
-        # PhishTank
-        phishtank_status = pt_res.get("status","unknown")
+        phishtank_status = pt_res.get("status", "unconfigured")
         if pt_res.get("in_database"):
+            checked_feeds.append("phishtank")
             intel_signals.append("PhishTank: URL confirmed in community phishing database — BLOCK.")
         else:
-            if phishtank_status == "unknown":
-                intel_signals.append("PhishTank: check skipped/unknown (no API key) — community DB not queried (no penalty).")
+            unavailable_feeds.append("phishtank")
+            if phishtank_status in ("unknown", "unconfigured"):
+                intel_signals.append("PhishTank: skipped (no API key configured) — community DB not queried.")
             else:
                 intel_signals.append(f"PhishTank status: {phishtank_status}.")
 
-        # Ensure at least one signal
         if not intel_signals:
             intel_signals.append("Threat intel checks completed — no active threats in available feeds.")
 
     except Exception as e:
         intel_signals.append(f"Threat intel orchestration error: {e} — warning only.")
+        unavailable_feeds = ["crt.sh", "urlhaus", "phishtank"]
 
     return {
         "domain": domain,
         "cert_age_days": cert_age_days,
         "cert_recent": cert_recent,
-        "urlhaus": urlhaus_data,
+        "urlhaus": urlhaus_data or {"status": "unknown", "count": 0},
         "phishtank": phishtank_status,
         "intel_signals": intel_signals,
+        "checked_feeds": checked_feeds,
+        "unavailable_feeds": unavailable_feeds,
     }
 
 
@@ -600,19 +669,30 @@ def analyze_url(url: str, check_live: bool = True) -> dict:
                 "text": f"Potential typosquatting: Domain references '{brand_found}' but does not resolve to its official portal."
             })
             
-    # 4. Low-Cost/Suspicious TLD Registrations
-    bad_tlds = ['.xyz', '.club', '.tk', '.ml', '.cf', '.gq', '.top', '.info', '.online', '.apk', '.cc', '.work']
-    tld_found = None
-    for tld in bad_tlds:
+    # 4. High-Risk Adult & Low-Cost/Abuse TLD Registrations
+    adult_hit = None
+    for tld in sorted(_ADULT_UNSAFE_TLDS):
         if domain.endswith(tld) or f"{tld}/" in url.lower() or f"{tld}?" in url.lower():
-            tld_found = tld
+            adult_hit = tld
             break
-    if tld_found:
-        score += 20
+    if adult_hit:
+        score += 35
         flags.append({
             "type": "warning",
-            "text": f"Suspicious Top-Level Domain: Ends in '{tld_found}', a common low-cost registration path for phishing campaigns."
+            "text": f"High-Risk / Adult TLD: Domain ends in '{adult_hit}', a restricted adult TLD frequently linked to malvertising and unsafe redirects."
         })
+    else:
+        tld_found = None
+        for tld in sorted(_BAD_TLDS_PHISH):
+            if domain.endswith(tld) or f"{tld}/" in url.lower() or f"{tld}?" in url.lower():
+                tld_found = tld
+                break
+        if tld_found:
+            score += 20
+            flags.append({
+                "type": "warning",
+                "text": f"Suspicious Top-Level Domain: Ends in '{tld_found}', a common low-cost registration path for phishing campaigns."
+            })
         
     # 5. Deeply Nested Subdomains
     dot_count = domain.count('.')
@@ -644,6 +724,7 @@ def analyze_url(url: str, check_live: bool = True) -> dict:
             "ip_address": probe["ip"],
             "http_status": probe["http_status"],
             "redirects": probe["redirect_count"],
+            "tls_available": probe.get("tls_available"),
         }
         for live_flag in probe["live_flags"]:
             score += live_flag.get("score_impact", 0)
@@ -652,9 +733,13 @@ def analyze_url(url: str, check_live: bool = True) -> dict:
                 "text": live_flag["text"]
             })
 
-    # 8. VirusTotal Live Threat Check (Optional if key set)
+    # 8. Optional Threat Reputation APIs (VirusTotal + Google Safe Browsing)
+    checked_feeds = []
+    unavailable_feeds = []
+
     vt_result = _check_virustotal(url)
-    if vt_result:
+    if vt_result is not None:
+        checked_feeds.append("virustotal")
         live_meta["virustotal"] = vt_result
         if vt_result["malicious"] > 0:
             vt_score_add = min(60, vt_result["malicious"] * 25)
@@ -663,6 +748,26 @@ def analyze_url(url: str, check_live: bool = True) -> dict:
                 "type": "danger",
                 "text": f"VirusTotal Threat Alert: Flagged as malicious by {vt_result['malicious']} security vendors."
             })
+    else:
+        unavailable_feeds.append("virustotal")
+
+    sb_result = _check_safe_browsing(url)
+    if sb_result["status"] in ("listed", "clean"):
+        checked_feeds.append("safe_browsing")
+        live_meta["safe_browsing"] = sb_result["status"]
+        if sb_result["status"] == "listed":
+            score += 65
+            flags.append({
+                "type": "danger",
+                "text": "Google Safe Browsing Alert: URL matches a known malware or social-engineering threat list."
+            })
+    else:
+        unavailable_feeds.append("safe_browsing")
+
+    live_meta["feed_coverage"] = {
+        "checked": checked_feeds,
+        "unavailable": unavailable_feeds,
+    }
 
     # 9. WHOIS Domain Age — Phase 4 improvement
     # Newly-registered domains are the #1 infrastructure signal for phishing.

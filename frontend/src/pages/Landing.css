@@ -993,6 +993,17 @@
   color: var(--text-muted);
 }
 
+.result-coverage-note {
+  margin: 2px 0 0;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: rgba(245, 158, 11, 0.1);
+  border: 1px solid rgba(245, 158, 11, 0.28);
+  color: #fde68a;
+  font-size: 0.78rem;
+  line-height: 1.4;
+}
+
 .result-full-link {
   background: transparent;
   border: none;
