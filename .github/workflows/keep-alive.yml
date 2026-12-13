@@ -1,0 +1,15 @@
+name: Render Keep-Alive
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+jobs:
+  ping:
+    name: Ping Render API health
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping Render API /health
+        run: |
+          curl -sf --max-time 60 --retry 2 --retry-delay 5 https://shieldai-api-18a4.onrender.com/health
