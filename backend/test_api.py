@@ -233,6 +233,51 @@ def test_verify_image_accepts_empty_content_type_with_ext(client, auth_headers, 
     assert res.status_code == 200
 
 
+def test_verify_image_returns_ela_hotspots(client, auth_headers):
+    import numpy as np
+    rng = np.random.default_rng(77)
+    yy, xx = np.mgrid[0:320, 0:320]
+    base = np.clip(np.stack([xx * 0.7, yy * 0.7, np.full((320, 320), 120.0)], axis=-1) + rng.normal(0, 1.8, (320, 320, 3)), 0, 255).astype(np.uint8)
+    patch = np.clip(110 + rng.normal(0, 26.0, (80, 80, 3)), 0, 255).astype(np.uint8)
+    base[100:180, 100:180] = patch
+    buf = io.BytesIO()
+    Image.fromarray(base).save(buf, format="JPEG", quality=92)
+    res = client.post(
+        "/verify/image",
+        files={"file": ("composite.jpg", buf.getvalue(), "image/jpeg")},
+        headers=auth_headers,
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert isinstance(body["ela_hotspots"], list)
+    assert len(body["ela_hotspots"]) >= 1
+    assert body["risk_score"] >= 40
+
+
+def test_verify_image_fuses_ai_generation_into_risk_score(client, auth_headers, monkeypatch):
+    """When AI generation is detected with high probability, even single-compression images must NOT score 'Safe'."""
+    monkeypatch.setattr(app_main, "extract_exif", lambda b: {})
+    monkeypatch.setattr(app_main, "perform_ela", lambda b: ("data:image/jpeg;base64,AAAA", 5, ["ELA single compression"]))
+    monkeypatch.setattr(
+        app_main,
+        "detect_ai_generation",
+        lambda b, fn, md: (True, 82, ["Periodic high-frequency 2D-FFT spectral peak"]),
+    )
+    jpg = _make_jpeg_bytes()
+    res = client.post(
+        "/verify/image",
+        files={"file": ("couple.jpg", jpg, "image/jpeg")},
+        headers=auth_headers,
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["is_ai_generated"] is True
+    assert body["is_clean"] is False
+    assert body["risk_score"] >= 70
+    assert body["risk_level"] != "Safe"
+    assert body["ai_model"]
+
+
 def test_verify_video_requires_auth(client):
     res = client.post("/verify/video", files={"file": ("a.mp4", b"x", "video/mp4")})
     assert res.status_code == 401

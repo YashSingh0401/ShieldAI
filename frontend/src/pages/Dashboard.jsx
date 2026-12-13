@@ -207,7 +207,7 @@ export default function Dashboard({ user, historyVersion = 0, onOpenGuide }) {
     { name: 'API server', desc: 'Backend HTTP health endpoint', Icon: Server, ...mapHealthItemStatus(health, 'api') },
     { name: 'Database', desc: 'Scan history storage connection', Icon: Database, ...mapHealthItemStatus(health, 'database') },
     { name: 'Video decoder (ffmpeg)', desc: 'Frame extraction runtime', Icon: Film, ...mapHealthItemStatus(health, 'ffmpeg') },
-    { name: 'Optional CLIP check', desc: 'Vision-language model flag', Icon: Cpu, ...mapHealthItemStatus(health, 'clip') },
+    { name: 'Vision-language AI check (CLIP)', desc: 'Semantic & synthetic image probe runtime', Icon: Cpu, ...mapHealthItemStatus(health, 'clip') },
   ];
 
   return (

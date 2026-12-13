@@ -1,6 +1,6 @@
 import { useState, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Upload, Sliders, Globe, Columns, Layers, LogIn, Info } from 'lucide-react';
+import { Upload, Sliders, Globe, Columns, Layers, LogIn, Info, Crosshair } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { api } from '../api/client.js';
 import { isGuestUser } from '../utils/authSession';
@@ -29,6 +29,7 @@ export default function ImageVerify({ user, onVerify }) {
   const [opacity, setOpacity] = useState(50);
   const [compareMode, setCompareMode] = useState('overlay'); // 'overlay' | 'split'
   const [splitSlider, setSplitSlider] = useState(50);
+  const [showHotspots, setShowHotspots] = useState(true);
   const [batchQueue, setBatchQueue] = useState([]);
   const [showCert, setShowCert] = useState(false);
 
@@ -37,6 +38,7 @@ export default function ImageVerify({ user, onVerify }) {
   const displayData = result || SAMPLE_IMAGE_REPORT;
   const isSample = Boolean(!result && !loading && !scanError);
   const outcome = !loading && !scanError ? resolveScanOutcome('image', displayData) : null;
+  const hotspots = Array.isArray(displayData.ela_hotspots) ? displayData.ela_hotspots : [];
 
   const exportJSON = () => {
     if (!result) return;
@@ -258,7 +260,11 @@ export default function ImageVerify({ user, onVerify }) {
 
   const extraChips = [];
   if (typeof displayData.ai_probability === 'number') {
-    extraChips.push(`Synthetic texture indicator: ${displayData.ai_probability}/100`);
+    extraChips.push(
+      displayData.is_ai_generated || displayData.ai_probability >= 55
+        ? `AI / synthetic likelihood: ${displayData.ai_probability}/100 (Flagged)`
+        : `AI / synthetic likelihood: ${displayData.ai_probability}/100`
+    );
   }
   if (displayData.c2pa?.verdict && displayData.c2pa.verdict !== 'UNSIGNED_MEDIA') {
     extraChips.push(`Content credentials: ${displayData.c2pa.verdict}`);
@@ -491,6 +497,18 @@ export default function ImageVerify({ user, onVerify }) {
                       </button>
                     </div>
 
+                    {hotspots.length > 0 && (
+                      <button
+                        type="button"
+                        aria-pressed={showHotspots}
+                        className={`btn btn-sm ${showHotspots ? 'btn-primary' : 'btn-secondary'}`}
+                        onClick={() => setShowHotspots((v) => !v)}
+                      >
+                        <Crosshair size={14} aria-hidden="true" />
+                        <span>{showHotspots ? `Hide regions (${hotspots.length})` : `Show regions (${hotspots.length})`}</span>
+                      </button>
+                    )}
+
                     <div className="opacity-slider-group">
                       <Sliders size={15} className="slider-icon" aria-hidden="true" />
                       <label htmlFor="ela-compare-range" className="slider-label">
@@ -518,42 +536,61 @@ export default function ImageVerify({ user, onVerify }) {
                 </div>
 
                 <div className="viewer-display">
-                  {compareMode === 'overlay' ? (
-                    <div className="image-stack">
+                  <div className={`image-stack ${compareMode === 'split' ? 'split-diff-stack' : ''}`}>
+                    <div className="image-stage">
                       <img
                         src={displayData.original}
-                        alt="Original uploaded or sample image"
+                        alt={
+                          compareMode === 'overlay'
+                            ? 'Original uploaded or sample image'
+                            : 'Original image (right side)'
+                        }
                         className="viewer-base-image"
                       />
                       <img
                         src={displayData.ela}
-                        alt="Error Level Analysis compression map"
+                        alt={
+                          compareMode === 'overlay'
+                            ? 'Error Level Analysis compression map'
+                            : 'Error Level Analysis view (left side)'
+                        }
                         className="viewer-ela-overlay-img"
-                        style={{ opacity: opacity / 100 }}
+                        style={
+                          compareMode === 'overlay'
+                            ? { opacity: opacity / 100 }
+                            : { clipPath: `inset(0 ${100 - splitSlider}% 0 0)` }
+                        }
                       />
+                      {compareMode === 'split' && (
+                        <div
+                          className="split-divider-line"
+                          style={{ left: `${splitSlider}%` }}
+                          aria-hidden="true"
+                        />
+                      )}
+                      {showHotspots && hotspots.length > 0 && (
+                        <div className="hotspot-overlay" aria-label={`${hotspots.length} flagged image regions`}>
+                          {hotspots.map((hs, idx) => (
+                            <div
+                              key={`${hs.x}-${hs.y}-${idx}`}
+                              className={`hotspot-box ${hs.kind === 'noise_mismatch' ? 'hotspot-noise' : 'hotspot-ela'}`}
+                              style={{
+                                left: `${hs.x * 100}%`,
+                                top: `${hs.y * 100}%`,
+                                width: `${hs.w * 100}%`,
+                                height: `${hs.h * 100}%`,
+                              }}
+                              title={`${hs.kind === 'noise_mismatch' ? 'Noise mismatch' : 'ELA spike'} (${hs.ratio}×)`}
+                            >
+                              <span className="hotspot-tag">
+                                #{idx + 1}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
                     </div>
-                  ) : (
-                    <div className="image-stack split-diff-stack">
-                      <img
-                        src={displayData.original}
-                        alt="Original image (right side)"
-                        className="viewer-base-image"
-                      />
-                      <img
-                        src={displayData.ela}
-                        alt="Error Level Analysis view (left side)"
-                        className="viewer-ela-overlay-img"
-                        style={{
-                          clipPath: `inset(0 ${100 - splitSlider}% 0 0)`,
-                        }}
-                      />
-                      <div
-                        className="split-divider-line"
-                        style={{ left: `${splitSlider}%` }}
-                        aria-hidden="true"
-                      />
-                    </div>
-                  )}
+                  </div>
 
                   <div className="display-legend">
                     {compareMode === 'overlay' ? (
@@ -582,6 +619,24 @@ export default function ImageVerify({ user, onVerify }) {
                             <div key={key} className="meta-row">
                               <span className="meta-key">{key}</span>
                               <span className="meta-value">{String(val)}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {hotspots.length > 0 && (
+                      <div>
+                        <h4 className="tech-subhead">Localized splice / anomaly regions</h4>
+                        <div className="metadata-grid">
+                          {hotspots.map((hs, idx) => (
+                            <div key={`${hs.x}-${hs.y}-${idx}`} className="meta-row">
+                              <span className="meta-key">
+                                Region #{idx + 1} · {hs.kind === 'noise_mismatch' ? 'Noise mismatch' : 'ELA spike'}
+                              </span>
+                              <span className="meta-value">
+                                {hs.ratio}× baseline · ({Math.round(hs.x * 100)}%, {Math.round(hs.y * 100)}%)
+                              </span>
                             </div>
                           ))}
                         </div>
@@ -652,6 +707,33 @@ export default function ImageVerify({ user, onVerify }) {
                         </div>
                       );
                     })()}
+
+                    {typeof displayData.ai_probability === 'number' && (
+                      <div>
+                        <h4 className="tech-subhead">AI &amp; spectral-sensor analysis</h4>
+                        <div className="metadata-grid">
+                          <div className="meta-row">
+                            <span className="meta-key">Engine</span>
+                            <span className="meta-value">{displayData.ai_model || 'Spectral-Sensor Forensics'}</span>
+                          </div>
+                          <div className="meta-row">
+                            <span className="meta-key">AI likelihood</span>
+                            <span className="meta-value">{displayData.ai_probability}/100</span>
+                          </div>
+                          <div className="meta-row">
+                            <span className="meta-key">Classification</span>
+                            <span className="meta-value">{displayData.is_ai_generated ? 'Synthetic / AI suspected' : 'Natural spectral profile'}</span>
+                          </div>
+                        </div>
+                        {Array.isArray(displayData.ai_indicators) && displayData.ai_indicators.length > 0 && (
+                          <ul className="ai-indicator-list" style={{ marginTop: '8px', paddingLeft: '18px', fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
+                            {displayData.ai_indicators.map((ind, idx) => (
+                              <li key={idx}>{ind}</li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    )}
 
                     {displayData.clip_coherence && (
                       <div>

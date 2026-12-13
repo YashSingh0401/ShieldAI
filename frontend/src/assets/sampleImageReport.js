@@ -12,6 +12,12 @@ export const SAMPLE_IMAGE_REPORT = {
   ela: sampleEla,
   anomalies: [
     'Non-uniform compression thresholds (high ELA density zones detected in localized splice region).',
+    'Regional texture/noise discrepancy (5.5x variance across textured zones) — consistent with multi-source compositing.',
+  ],
+  ela_hotspots: [
+    { x: 0.2489, y: 0.2133, w: 0.0711, h: 0.1067, ratio: 5.51, kind: 'noise_mismatch' },
+    { x: 0.32, y: 0.2133, w: 0.0711, h: 0.1067, ratio: 5.51, kind: 'noise_mismatch' },
+    { x: 0.3911, y: 0.2133, w: 0.0711, h: 0.1067, ratio: 5.51, kind: 'noise_mismatch' },
   ],
   is_ai_generated: false,
   ai_probability: 18,

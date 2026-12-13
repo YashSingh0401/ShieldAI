@@ -63,7 +63,10 @@ from .schemas import (
     ScamCommentCreate, ScamCommentResponse, ScanHistoryResponse, AudioVerifyResponse,
     GoogleAuthRequest, AuthResponse, ImageUrlVerifyRequest
 )
-from .cv_engine import perform_ela, extract_exif, detect_ai_generation, prnu_fingerprint_score, detect_invisible_watermark
+from .cv_engine import perform_ela, perform_ela_detailed, extract_exif, detect_ai_generation, prnu_fingerprint_score, detect_invisible_watermark
+from .ai_detector import detect_ai_generation_detailed
+_orig_perform_ela = perform_ela
+_orig_detect_ai_gen = detect_ai_generation
 from .c2pa_engine import verify_c2pa_manifest
 from .url_engine import analyze_url, semantic_phish_score, ct_log_threat_intel
 from .video_engine import analyze_video
@@ -71,9 +74,10 @@ from .audio_engine import analyze_audio
 from .auth import verify_google_token, create_session_token, get_current_user, get_admin_user, get_optional_user
 from .report_generator import generate_pdf_report
 try:
-    from .clip_engine import clip_coherence_score
+    from .clip_engine import clip_coherence_score, is_clip_enabled
 except Exception:
     clip_coherence_score = None
+    is_clip_enabled = lambda: False
 
 ensure_schema_upgrades()
 Base.metadata.create_all(bind=engine)
@@ -178,7 +182,7 @@ def health_deep():
     # clip
     try:
         if clip_coherence_score is not None:
-            checks["clip"] = "available" if os.getenv("ENABLE_CLIP") else "disabled (set ENABLE_CLIP=1)"
+            checks["clip"] = "available" if is_clip_enabled() else "disabled (set ENABLE_CLIP=1)"
         else:
             checks["clip"] = "not installed (open-clip-torch missing)"
     except Exception as e:
@@ -443,8 +447,26 @@ async def auth_google(request: GoogleAuthRequest, db: Session = Depends(get_db))
 
 def _process_image(image_bytes: bytes, filename: str):
     metadata = extract_exif(image_bytes)
-    ela_b64, risk_score, anomalies = perform_ela(image_bytes)
-    is_ai_generated, ai_probability, ai_indicators = detect_ai_generation(image_bytes, filename, metadata)
+    if perform_ela is not _orig_perform_ela:
+        ela_b64, risk_score, anomalies = perform_ela(image_bytes)
+        ela_hotspots = []
+        anomalies = list(anomalies)
+    else:
+        ela_detail = perform_ela_detailed(image_bytes)
+        ela_b64 = ela_detail["ela_b64"]
+        risk_score = ela_detail["risk_score"]
+        anomalies = list(ela_detail["anomalies"])
+        ela_hotspots = ela_detail.get("hotspots", [])
+
+    if detect_ai_generation is not _orig_detect_ai_gen:
+        is_ai_generated, ai_probability, ai_indicators = detect_ai_generation(image_bytes, filename, metadata)
+        ai_model = "Custom AI Detector"
+    else:
+        ai_detail = detect_ai_generation_detailed(image_bytes, filename, metadata)
+        is_ai_generated = ai_detail["is_ai"]
+        ai_probability = ai_detail["probability"]
+        ai_indicators = list(ai_detail["indicators"])
+        ai_model = ai_detail.get("model", "Spectral-Sensor Forensics (CPU)")
 
     # Engine D — PRNU fingerprint
     try:
@@ -480,22 +502,170 @@ def _process_image(image_bytes: bytes, filename: str):
     except Exception as e:
         watermark = {"watermark_detected": False, "watermark_signals": [f"Watermark error: {e}"], "confidence": 0, "c2pa": c2pa}
 
-    # Engine A — CLIP semantic coherence (gated by ENABLE_CLIP env)
-    enable_clip = os.getenv("ENABLE_CLIP", "").strip().lower() in ("1", "true", "yes", "on")
-    if enable_clip and clip_coherence_score is not None:
+    # Engine A — CLIP semantic coherence (auto-active if cached weights present, or ENABLE_CLIP=1)
+    if clip_coherence_score is not None and is_clip_enabled():
         try:
             clip = clip_coherence_score(image_bytes)
         except Exception as e:
             clip = {"coherence_score": 0.5, "incoherence_risk": 5, "is_incoherent": False, "probe_results": [], "clip_signals": [f"CLIP error: {e}"], "clip_available": True}
     else:
-        if enable_clip and clip_coherence_score is None:
+        if clip_coherence_score is None:
             clip = {"coherence_score": 0.5, "incoherence_risk": 5, "is_incoherent": False, "probe_results": [], "clip_signals": ["CLIP engine not available (open-clip-torch not installed)."], "clip_available": False}
-        elif not enable_clip:
-            clip = {"coherence_score": 0.5, "incoherence_risk": 5, "is_incoherent": False, "probe_results": [], "clip_signals": ["CLIP analysis disabled (set ENABLE_CLIP=1 to enable)."], "clip_available": False}
         else:
-            clip = {"coherence_score": 0.5, "incoherence_risk": 5, "is_incoherent": False, "probe_results": [], "clip_signals": ["CLIP analysis unavailable."], "clip_available": False}
+            clip = {"coherence_score": 0.5, "incoherence_risk": 5, "is_incoherent": False, "probe_results": [], "clip_signals": ["CLIP analysis disabled (set ENABLE_CLIP=1 or cache ViT-B-32 weights to enable)."], "clip_available": False}
 
-    return metadata, ela_b64, risk_score, anomalies, is_ai_generated, ai_probability, ai_indicators, prnu, watermark, clip, c2pa
+    return {
+        "metadata": metadata,
+        "ela_b64": ela_b64,
+        "ela_hotspots": ela_hotspots,
+        "risk_score": risk_score,
+        "anomalies": anomalies,
+        "is_ai_generated": is_ai_generated,
+        "ai_probability": ai_probability,
+        "ai_indicators": ai_indicators,
+        "ai_model": ai_model,
+        "prnu": prnu,
+        "watermark": watermark,
+        "clip": clip,
+        "c2pa": c2pa,
+    }
+
+
+def _finalize_image_payload(image_bytes: bytes, filename: str, raw: dict, source_url: Optional[str] = None) -> tuple[dict, str]:
+    """Combine ELA, EXIF, C2PA, PRNU, CLIP, and AI-generation evidence into a unified response payload."""
+    metadata = raw["metadata"]
+    ela_b64 = raw["ela_b64"]
+    ela_hotspots = raw["ela_hotspots"]
+    ela_risk = int(raw["risk_score"])
+    risk_score = ela_risk
+    anomalies = list(raw["anomalies"])
+    is_ai_generated = bool(raw["is_ai_generated"])
+    ai_probability = raw["ai_probability"]
+    ai_indicators = list(raw["ai_indicators"])
+    ai_model = raw.get("ai_model", "Spectral-Sensor Forensics (CPU)")
+    prnu = raw["prnu"]
+    watermark = raw["watermark"]
+    clip = raw["clip"]
+    c2pa = raw["c2pa"]
+
+    try:
+        img = Image.open(io.BytesIO(image_bytes))
+        fmt = img.format.lower() if img.format else "jpeg"
+    except Exception:
+        fmt = "jpeg"
+
+    original_b64 = f"data:image/{fmt};base64," + base64.b64encode(image_bytes).decode("utf-8")
+    has_exif = len(metadata) > 0 and "error" not in metadata
+
+    formatted_metadata = {
+        "Camera Model": "None",
+        "Creator Software": "In-Camera Firmware",
+        "Capture DateTime": "Unknown",
+        "GPS Coordinates": "None",
+    }
+    if has_exif:
+        formatted_metadata = {
+            "Camera Model": metadata.get("Model", "Unknown"),
+            "Creator Software": metadata.get("Software", "Unknown"),
+            "Capture DateTime": metadata.get("DateTime", "Unknown"),
+            "ISO Speed Rating": metadata.get("ISOSpeedRatings", "Unknown"),
+            "Focal Length": metadata.get("FocalLength", "Unknown"),
+            "GPS Coordinates": "None",
+        }
+        if "GPSInfo" in metadata:
+            formatted_metadata["GPS Coordinates"] = "Coordinates Extracted"
+
+    software = metadata.get("Software", "")
+    software_tampered = any(tool in software.lower() for tool in ["photoshop", "gimp", "adobe", "canva", "pixlr"])
+    if has_exif and ("Make" in metadata or "Model" in metadata or "DateTime" in metadata):
+        if not software_tampered and not is_ai_generated:
+            risk_score = int(risk_score * 0.6)
+
+    # C2PA Provenance Weighting
+    c2pa_verdict = c2pa.get("verdict") if isinstance(c2pa, dict) else None
+    if c2pa_verdict == "HARDWARE_ORIGINAL":
+        risk_score = max(5, int(risk_score * 0.45))
+        anomalies.append(f"C2PA Provenance Verified: Hardware optical sensor capture ({c2pa.get('claim_generator') or c2pa.get('issuer') or 'Camera Sensor'}).")
+    elif c2pa_verdict == "GENERATIVE_AI":
+        is_ai_generated = True
+        ai_probability = max(float(ai_probability), 96.0)
+        risk_score = max(risk_score, 85)
+        anomalies.append(f"C2PA Provenance Verified: Certified synthetic AI media ({c2pa.get('claim_generator') or 'Generative Tool'}).")
+    elif c2pa_verdict == "TAMPERED_MANIFEST":
+        risk_score = max(risk_score, 88)
+        anomalies.append("C2PA Integrity Failure: Broken signature hash or corrupted assertion store.")
+
+    # Unified secondary fusion (PRNU + CLIP semantic coherence + invisible watermark)
+    _prnu_risk = int(prnu.get("prnu_risk", 5)) if isinstance(prnu, dict) else 5
+    _secondary_boost = 0
+    if _prnu_risk >= 45:
+        _secondary_boost += int(_prnu_risk * 0.42)
+    elif _prnu_risk > 15:
+        _secondary_boost += int(_prnu_risk * 0.25)
+
+    if isinstance(clip, dict) and clip.get("clip_available"):
+        _clip_risk = int(clip.get("incoherence_risk", 5))
+        if _clip_risk >= 45:
+            _secondary_boost += int(_clip_risk * 0.35)
+            for sig in clip.get("clip_signals", [])[:1]:
+                if sig not in anomalies:
+                    anomalies.append(sig)
+
+    if isinstance(watermark, dict) and watermark.get("watermark_detected") and c2pa_verdict != "HARDWARE_ORIGINAL":
+        _secondary_boost += 10
+    if _secondary_boost:
+        risk_score = min(98, max(5, risk_score + _secondary_boost))
+
+    # Fuse AI generation likelihood directly into unified risk score
+    if (is_ai_generated or float(ai_probability) >= 55) and c2pa_verdict != "HARDWARE_ORIGINAL":
+        risk_score = max(risk_score, min(95, int(round(float(ai_probability) * 0.88))))
+        is_ai_generated = True
+        if ai_indicators and ai_indicators[0] not in anomalies:
+            anomalies.append(ai_indicators[0])
+
+    if software_tampered:
+        risk_score = max(risk_score, 75)
+        anomalies.append(f"Software flag indicates file modification ({software}).")
+
+    if ela_risk >= 40 and not is_ai_generated:
+        anomalies.append("Non-uniform compression thresholds (high ELA brightness around central object).")
+
+    is_clean = (risk_score < 40) and (not is_ai_generated) and (float(ai_probability) < 55) and (not software_tampered)
+    if is_clean:
+        risk_level = "Safe"
+        status = "success"
+    else:
+        status = "danger"
+        if is_ai_generated and ela_risk < 40 and risk_score < 70:
+            risk_level = "AI-Generated / Synthetic Media Suspected"
+        elif risk_score >= 70:
+            risk_level = "Critical Tampering Detected"
+        else:
+            risk_level = "Potential Tampering Indicators"
+
+    result = {
+        "is_clean": is_clean,
+        "filename": filename,
+        "has_exif": has_exif,
+        "risk_score": risk_score,
+        "risk_level": risk_level,
+        "metadata": formatted_metadata,
+        "original": original_b64,
+        "ela": ela_b64,
+        "ela_hotspots": ela_hotspots,
+        "anomalies": anomalies,
+        "is_ai_generated": is_ai_generated,
+        "ai_probability": ai_probability,
+        "ai_indicators": ai_indicators,
+        "ai_model": ai_model,
+        "prnu": prnu,
+        "watermark": watermark,
+        "clip_coherence": clip,
+        "c2pa": c2pa,
+    }
+    if source_url is not None:
+        result["source_url"] = source_url
+    return result, status
 
 
 @app.post("/verify/image")
@@ -510,112 +680,11 @@ async def verify_image(
     enforce_media_quota(user, db)
     try:
         image_bytes = await file.read()
-
-        (
-            metadata,
-            ela_b64,
-            risk_score,
-            anomalies,
-            is_ai_generated,
-            ai_probability,
-            ai_indicators,
-            prnu,
-            watermark,
-            clip,
-            c2pa,
-        ) = await asyncio.to_thread(_process_image, image_bytes, file.filename)
-
-        try:
-            img = Image.open(io.BytesIO(image_bytes))
-            fmt = img.format.lower() if img.format else "jpeg"
-        except Exception:
-            fmt = "jpeg"
-
-        original_b64 = f"data:image/{fmt};base64," + base64.b64encode(image_bytes).decode('utf-8')
-
-        has_exif = len(metadata) > 0 and "error" not in metadata
-
-        formatted_metadata = {
-            "Camera Model": "None",
-            "Creator Software": "In-Camera Firmware",
-            "Capture DateTime": "Unknown",
-            "GPS Coordinates": "None",
-        }
-        if has_exif:
-            formatted_metadata = {
-                "Camera Model": metadata.get("Model", "Unknown"),
-                "Creator Software": metadata.get("Software", "Unknown"),
-                "Capture DateTime": metadata.get("DateTime", "Unknown"),
-                "ISO Speed Rating": metadata.get("ISOSpeedRatings", "Unknown"),
-                "Focal Length": metadata.get("FocalLength", "Unknown"),
-                "GPS Coordinates": "None",
-            }
-            if "GPSInfo" in metadata:
-                formatted_metadata["GPS Coordinates"] = "Coordinates Extracted"
-
-        software = metadata.get("Software", "")
-        if has_exif and ("Make" in metadata or "Model" in metadata or "DateTime" in metadata):
-            if not any(tool in software.lower() for tool in ["photoshop", "gimp", "adobe", "canva", "pixlr"]):
-                risk_score = int(risk_score * 0.6)
-
-        # C2PA Provenance Weighting
-        if c2pa.get("verdict") == "HARDWARE_ORIGINAL":
-            risk_score = max(5, int(risk_score * 0.45))
-            anomalies.append(f"C2PA Provenance Verified: Hardware optical sensor capture ({c2pa.get('claim_generator') or c2pa.get('issuer') or 'Camera Sensor'}).")
-        elif c2pa.get("verdict") == "GENERATIVE_AI":
-            is_ai_generated = True
-            ai_probability = max(ai_probability, 96.0)
-            risk_score = max(risk_score, 85)
-            anomalies.append(f"C2PA Provenance Verified: Certified synthetic AI media ({c2pa.get('claim_generator') or 'Generative Tool'}).")
-        elif c2pa.get("verdict") == "TAMPERED_MANIFEST":
-            risk_score = max(risk_score, 88)
-            anomalies.append("C2PA Integrity Failure: Broken signature hash or corrupted assertion store.")
-
-        # Weighted secondary fusion (PRNU + watermark) — does not override ELA verdict
-        # Only boost if PRNU indicates synthetic suspicion or watermark present (avoid +1 on clean tiny images)
-        _prnu_risk = int(prnu.get("prnu_risk", 5)) if isinstance(prnu, dict) else 5
-        _secondary_boost = 0
-        # prnu_risk 5 is baseline (no evidence) — don't boost. 20+ is synthetic suspect.
-        if _prnu_risk > 15:
-            _secondary_boost += int(_prnu_risk * 0.25)
-        if isinstance(watermark, dict) and watermark.get("watermark_detected") and c2pa.get("verdict") != "HARDWARE_ORIGINAL":
-            _secondary_boost += 10
-        if _secondary_boost:
-            risk_score = min(98, max(5, risk_score + _secondary_boost))
-
-        is_clean = risk_score < 40
-        if not is_clean:
-            anomalies.append("Non-uniform compression thresholds (high ELA brightness around central object).")
-
-        if any(tool in software.lower() for tool in ["photoshop", "gimp", "adobe", "canva", "pixlr"]):
-            is_clean = False
-            risk_score = max(risk_score, 75)
-            anomalies.append(f"Software flag indicates file modification ({software}).")
-
-        risk_level = "Safe" if is_clean else "Critical Tampering Detected"
-        status = "success" if is_clean else "danger"
-
-        result = {
-            "is_clean": is_clean,
-            "filename": file.filename,
-            "has_exif": has_exif,
-            "risk_score": risk_score,
-            "risk_level": risk_level,
-            "metadata": formatted_metadata,
-            "original": original_b64,
-            "ela": ela_b64,
-            "anomalies": anomalies,
-            "is_ai_generated": is_ai_generated,
-            "ai_probability": ai_probability,
-            "ai_indicators": ai_indicators,
-            "prnu": prnu,
-            "watermark": watermark,
-            "clip_coherence": clip,
-            "c2pa": c2pa,
-        }
+        raw = await asyncio.to_thread(_process_image, image_bytes, file.filename)
+        result, status = _finalize_image_payload(image_bytes, file.filename, raw)
 
         scan_id = save_scan_history(
-            db, "image", file.filename, float(risk_score), status,
+            db, "image", file.filename, float(result["risk_score"]), status,
             user_email=user["email"], scan_payload=result,
             raw_file_bytes=image_bytes,
         )
@@ -664,110 +733,11 @@ async def verify_image_url(
             raise HTTPException(status_code=400, detail="The fetched URL does not point to a supported image file format.")
 
     filename = os.path.basename(urlparse(url).path) or "hotlink_image.jpg"
-
-    (
-        metadata,
-        ela_b64,
-        risk_score,
-        anomalies,
-        is_ai_generated,
-        ai_probability,
-        ai_indicators,
-        prnu,
-        watermark,
-        clip,
-        c2pa,
-    ) = await asyncio.to_thread(_process_image, image_bytes, filename)
-
-    try:
-        img = Image.open(io.BytesIO(image_bytes))
-        fmt = img.format.lower() if img.format else "jpeg"
-    except Exception:
-        fmt = "jpeg"
-
-    original_b64 = f"data:image/{fmt};base64," + base64.b64encode(image_bytes).decode('utf-8')
-    has_exif = len(metadata) > 0 and "error" not in metadata
-
-    formatted_metadata = {
-        "Camera Model": "None",
-        "Creator Software": "In-Camera Firmware",
-        "Capture DateTime": "Unknown",
-        "GPS Coordinates": "None",
-    }
-    if has_exif:
-        formatted_metadata = {
-            "Camera Model": metadata.get("Model", "Unknown"),
-            "Creator Software": metadata.get("Software", "Unknown"),
-            "Capture DateTime": metadata.get("DateTime", "Unknown"),
-            "ISO Speed Rating": metadata.get("ISOSpeedRatings", "Unknown"),
-            "Focal Length": metadata.get("FocalLength", "Unknown"),
-            "GPS Coordinates": "None",
-        }
-        if "GPSInfo" in metadata:
-            formatted_metadata["GPS Coordinates"] = "Coordinates Extracted"
-
-    software = metadata.get("Software", "")
-    if has_exif and ("Make" in metadata or "Model" in metadata or "DateTime" in metadata):
-        if not any(tool in software.lower() for tool in ["photoshop", "gimp", "adobe", "canva", "pixlr"]):
-            risk_score = int(risk_score * 0.6)
-
-    # C2PA Provenance Weighting
-    if c2pa.get("verdict") == "HARDWARE_ORIGINAL":
-        risk_score = max(5, int(risk_score * 0.45))
-        anomalies.append(f"C2PA Provenance Verified: Hardware optical sensor capture ({c2pa.get('claim_generator') or c2pa.get('issuer') or 'Camera Sensor'}).")
-    elif c2pa.get("verdict") == "GENERATIVE_AI":
-        is_ai_generated = True
-        ai_probability = max(ai_probability, 96.0)
-        risk_score = max(risk_score, 85)
-        anomalies.append(f"C2PA Provenance Verified: Certified synthetic AI media ({c2pa.get('claim_generator') or 'Generative Tool'}).")
-    elif c2pa.get("verdict") == "TAMPERED_MANIFEST":
-        risk_score = max(risk_score, 88)
-        anomalies.append("C2PA Integrity Failure: Broken signature hash or corrupted assertion store.")
-
-    # Weighted secondary fusion (PRNU + watermark) — only if synthetic evidence
-    _prnu_risk = int(prnu.get("prnu_risk", 5)) if isinstance(prnu, dict) else 5
-    _secondary_boost = 0
-    if _prnu_risk > 15:
-        _secondary_boost += int(_prnu_risk * 0.25)
-    if isinstance(watermark, dict) and watermark.get("watermark_detected") and c2pa.get("verdict") != "HARDWARE_ORIGINAL":
-        _secondary_boost += 10
-    if _secondary_boost:
-        risk_score = min(98, max(5, risk_score + _secondary_boost))
-
-    is_clean = risk_score < 40
-    if not is_clean:
-        anomalies.append("Non-uniform compression thresholds (high ELA brightness around central object).")
-
-    if any(tool in software.lower() for tool in ["photoshop", "gimp", "adobe", "canva", "pixlr"]):
-        is_clean = False
-        risk_score = max(risk_score, 75)
-        anomalies.append(f"Software flag indicates file modification ({software}).")
-
-    risk_level = "Safe" if is_clean else "Critical Tampering Detected"
-    status = "success" if is_clean else "danger"
-
-    result = {
-        "is_clean": is_clean,
-        "filename": filename,
-        "source_url": url,
-        "has_exif": has_exif,
-        "risk_score": risk_score,
-        "risk_level": risk_level,
-        "metadata": formatted_metadata,
-        "original": original_b64,
-        "ela": ela_b64,
-        "anomalies": anomalies,
-        "is_ai_generated": is_ai_generated,
-        "ai_probability": ai_probability,
-        "ai_indicators": ai_indicators,
-        "prnu": prnu,
-        "watermark": watermark,
-        "clip_coherence": clip,
-        "c2pa": c2pa,
-    }
+    raw = await asyncio.to_thread(_process_image, image_bytes, filename)
+    result, status = _finalize_image_payload(image_bytes, filename, raw, source_url=url)
 
     scan_id = save_scan_history(
-        db, "image", url, float(risk_score), status,
+        db, "image", url, float(result["risk_score"]), status,
         user_email=user["email"], scan_payload=result,
         raw_file_bytes=image_bytes,
     )

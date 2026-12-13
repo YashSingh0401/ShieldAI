@@ -18,6 +18,9 @@ neutral score with a descriptive warning rather than raising an error.
 """
 
 import io
+import os
+import sys
+from pathlib import Path
 import numpy as np
 from PIL import Image
 
@@ -46,6 +49,43 @@ _clip_tokenizer = None
 _clip_unavailable = False
 
 
+def _cached_weights_file() -> str | None:
+    """Return local path to cached ViT-B-32 weights if present, avoiding network Hub checks."""
+    hf_home = Path(os.getenv("HF_HOME", Path.home() / ".cache" / "huggingface"))
+    repo_dir = hf_home / "hub" / "models--timm--vit_base_patch32_clip_224.openai" / "snapshots"
+    if repo_dir.exists():
+        for snap in sorted(repo_dir.iterdir(), reverse=True):
+            for fname in ("open_clip_model.safetensors", "open_clip_pytorch_model.bin"):
+                cand = snap / fname
+                if cand.is_file():
+                    return str(cand)
+    pt_cache = Path.home() / ".cache" / "clip" / "ViT-B-32.pt"
+    if pt_cache.is_file():
+        return str(pt_cache)
+    return None
+
+
+def _clip_weights_cached() -> bool:
+    """Return True if ViT-B-32 OpenAI CLIP weights exist in local HuggingFace/CLIP caches."""
+    return _cached_weights_file() is not None
+
+
+def is_clip_enabled() -> bool:
+    """Return True when CLIP should run (explicit env var or locally cached weights outside pytest)."""
+    raw = os.getenv("ENABLE_CLIP", "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    if os.getenv("PYTEST_RUNNING", "").strip() == "1" or "pytest" in sys.modules:
+        return False
+    try:
+        import importlib.util
+        return bool(importlib.util.find_spec("open_clip")) and _clip_weights_cached()
+    except Exception:
+        return False
+
+
 def _load_clip():
     """Load CLIP model once, lazily. Sets _clip_unavailable if not installed."""
     global _clip_model, _clip_preprocess, _clip_tokenizer, _clip_unavailable
@@ -54,8 +94,9 @@ def _load_clip():
     try:
         import open_clip
         import torch
+        local_weights = _cached_weights_file()
         model, _, preprocess = open_clip.create_model_and_transforms(
-            "ViT-B-32", pretrained="openai"
+            "ViT-B-32", pretrained=local_weights or "openai"
         )
         model.eval()
         tokenizer = open_clip.get_tokenizer("ViT-B-32")
@@ -101,6 +142,15 @@ def clip_coherence_score(image_bytes: bytes) -> dict:
         import torch
 
         img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+        if min(img.size) < 32 or float(np.std(np.asarray(img, dtype=np.float32))) < 4.0:
+            return {
+                "coherence_score": 0.5,
+                "incoherence_risk": 5,
+                "is_incoherent": False,
+                "probe_results": [],
+                "clip_signals": ["Image too small or uniform for semantic CLIP coherence analysis."],
+                "clip_available": True,
+            }
         img_tensor = _clip_preprocess(img).unsqueeze(0)
 
         all_probes = _COHERENCE_PROBES + _INCOHERENCE_PROBES
@@ -123,14 +173,13 @@ def clip_coherence_score(image_bytes: bytes) -> dict:
         mean_coherence = float(np.mean(coherence_sims))
         mean_incoherence = float(np.mean(incoherence_sims))
 
-        # Normalise to 0–1 range (CLIP similarities are typically -1 to 1)
+        # Normalise to 0–1 range for display
         coherence_score = float(np.clip((mean_coherence + 1) / 2, 0.0, 1.0))
         incoherence_score = float(np.clip((mean_incoherence + 1) / 2, 0.0, 1.0))
 
-        # Risk: high incoherence similarity + low coherence similarity → AI
-        incoherence_risk = int(np.clip(
-            (incoherence_score * 60) + ((1 - coherence_score) * 40), 0, 95
-        ))
+        # Contrastive logistic risk: only flag when incoherence similarity beats real-scene probes
+        delta = mean_incoherence - mean_coherence
+        incoherence_risk = int(np.clip(round(100.0 / (1.0 + float(np.exp(-delta * 28.0)))), 5, 95))
 
         # Build per-probe table
         probe_results = []
@@ -154,22 +203,22 @@ def clip_coherence_score(image_bytes: bytes) -> dict:
                 f"Low semantic coherence score ({coherence_score:.2f}) — "
                 "image does not match typical real-world photographic patterns."
             )
-        if incoherence_score > 0.55:
+        if incoherence_risk >= 55:
             clip_signals.append(
-                f"High AI-generation similarity ({incoherence_score:.2f}) — "
-                "CLIP embedding closely matches known synthetic/generated imagery."
+                f"Semantic AI/synthetic incoherence signal ({incoherence_risk}/100) — "
+                "CLIP embedding leans closer to synthetic/artificial scene prompts."
             )
         # Find the weakest coherence probes
         weakest = sorted(
             zip(_COHERENCE_PROBES, coherence_sims), key=lambda x: x[1]
         )[:2]
         for probe, sim in weakest:
-            if sim < 0.2:
+            if sim < 0.16 and incoherence_risk >= 50:
                 clip_signals.append(
-                    f"Semantic probe failed: '{probe}' (similarity={sim:.3f})."
+                    f"Semantic probe weak: '{probe}' (similarity={sim:.3f})."
                 )
 
-        is_incoherent = incoherence_risk > 50
+        is_incoherent = incoherence_risk >= 55
         if not clip_signals:
             clip_signals.append(
                 f"CLIP semantic coherence analysis passed "

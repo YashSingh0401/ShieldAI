@@ -11,7 +11,7 @@ import pytest
 from PIL import Image
 
 from app import audio_engine, video_engine
-from app.cv_engine import perform_ela, _blockiness, detect_ai_generation
+from app.cv_engine import perform_ela, perform_ela_detailed, _blockiness, detect_ai_generation
 from app.url_engine import analyze_url, calculate_shannon_entropy
 
 
@@ -76,6 +76,46 @@ def test_tampered_image_high_risk():
     assert any("Non-uniform" in a or "localized" in a for a in anomalies)
 
 
+def test_localized_small_splice_detected_via_hotspots():
+    """A ~4% localized composite patch should trigger tiled ELA / noise discrepancy even when global high_diff_pct < 25%."""
+    rng = np.random.default_rng(123)
+    yy, xx = np.mgrid[0:512, 0:512]
+    # Smooth gradient + uniform film grain saved cleanly once
+    base = np.stack([
+        ((xx * 255) // 512),
+        ((yy * 255) // 512),
+        128 + ((np.sin(xx / 18.0) * 40).astype(np.int32)),
+    ], axis=-1).astype(np.float32)
+    base = np.clip(base + rng.normal(0, 2.0, size=base.shape), 0, 255).astype(np.uint8)
+    clean_buf = io.BytesIO()
+    Image.fromarray(base).save(clean_buf, format="JPEG", quality=92)
+    clean_arr = np.array(Image.open(io.BytesIO(clean_buf.getvalue())).convert("RGB"))
+
+    # Spliced 96x96 patch (~3.5% area) from a harsher-compressed / sharper source
+    patch_noise = np.clip(120 + rng.normal(0, 26.0, size=(96, 96, 3)), 0, 255).astype(np.uint8)
+    patch_buf = io.BytesIO()
+    Image.fromarray(patch_noise).save(patch_buf, format="JPEG", quality=55)
+    patch_arr = np.array(Image.open(io.BytesIO(patch_buf.getvalue())).convert("RGB"))
+
+    clean_arr[180:276, 180:276] = patch_arr
+    comp_buf = io.BytesIO()
+    Image.fromarray(clean_arr).save(comp_buf, format="JPEG", quality=92)
+    composite_bytes = comp_buf.getvalue()
+
+    detail = perform_ela_detailed(composite_bytes)
+    assert detail["risk_score"] >= 40
+    assert len(detail["hotspots"]) >= 1
+    for hs in detail["hotspots"]:
+        assert 0.0 <= hs["x"] <= 1.0 and 0.0 <= hs["y"] <= 1.0
+        assert 0.0 < hs["w"] <= 1.0 and 0.0 < hs["h"] <= 1.0
+
+
+def test_clean_gradient_has_no_hotspots(clean_image_bytes):
+    detail = perform_ela_detailed(clean_image_bytes)
+    assert detail["risk_score"] <= 20
+    assert detail["hotspots"] == []
+
+
 def test_blockiness_orders_images():
     grid = np.arange(32 * 32, dtype=np.uint8).reshape(32, 32) % 64
     blocks = np.kron(grid, np.ones((8, 8), dtype=np.uint8))
@@ -87,6 +127,28 @@ def test_detect_ai_generation_returns_structured_output(clean_image_bytes):
     is_ai, probability, indicators = detect_ai_generation(clean_image_bytes, "photo.png", {})
     assert isinstance(is_ai, bool)
     assert 0 <= probability <= 100
+
+
+def test_ai_detector_flags_periodic_upsampler_and_smooth_diffusion():
+    """Images with GAN/VAE periodic upsampler FFT peaks + attenuated micro-texture should flag >= 55."""
+    from app.ai_detector import detect_ai_generation_detailed
+
+    h, w = 256, 256
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    # Smooth gradient base with sharp edges + periodic 4px upsampler checkerboard grid in spatial residual
+    base = 128.0 + 60.0 * np.sin(xx / 45.0) * np.cos(yy / 45.0)
+    grid_artifact = 6.0 * (((xx.astype(int) % 4 == 0).astype(np.float32) * 2 - 1) * ((yy.astype(int) % 4 == 0).astype(np.float32) * 2 - 1))
+    # Strong coupled chroma + low-variance smooth regions
+    r = np.clip(base + grid_artifact, 0, 255)
+    g = np.clip(base + grid_artifact * 0.9, 0, 255)
+    b = np.clip(base - grid_artifact * 0.8, 0, 255)
+    arr = np.stack([r, g, b], axis=-1).astype(np.uint8)
+    raw = _image_bytes(Image.fromarray(arr))
+
+    detail = detect_ai_generation_detailed(raw, "render_001.png", {})
+    assert detail["is_ai"] is True
+    assert detail["probability"] >= 55
+    assert len(detail["indicators"]) >= 1
 
 
 # ─── Audio Engine (fallback path, no ffmpeg) ─────────────────────────────────
